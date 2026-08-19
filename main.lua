@@ -6,11 +6,35 @@ local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local InputDialog = require("ui/widget/inputdialog")
+local TextViewer = require("ui/widget/textviewer")
 local _ = require("gettext")
 local T = require("ffi/util").template
 
+local HISTORY_LIMIT = 120
+local MAX_PERIOD_ROLLOVER = 400
+
+local function basename(path)
+    return type(path) == "string" and (path:match("([^/\\]+)$") or path) or ""
+end
+
+local function round(value, digits)
+    local factor = 10 ^ (digits or 0)
+    return math.floor((tonumber(value) or 0) * factor + 0.5) / factor
+end
+
+local function parseDateKey(key)
+    if type(key) ~= "string" then return nil end
+    local year, month, day = key:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+    if not year then return nil end
+    return os.time({
+        year = tonumber(year), month = tonumber(month), day = tonumber(day),
+        hour = 12, min = 0, sec = 0,
+    })
+end
+
 local ReadingGoal = WidgetContainer:extend{
     name = "reading_goal",
+    is_doc_only = true,
 
     goal_type = nil,
     goal_percentage = 0,
@@ -44,6 +68,10 @@ end
 function ReadingGoal:init()
     self:onDispatcherRegisterActions()
     self.settings = G_reader_settings:readSetting("reading_goal_settings", {})
+    if type(self.settings) ~= "table" then self.settings = {} end
+    if type(self.settings.history) ~= "table" then self.settings.history = {} end
+    self.settings.schema_version = 4
+    self:_persistSettings()
 
     self:_repositionInMenu()
 
@@ -70,23 +98,75 @@ end
 
 function ReadingGoal:onReaderReady()
     self:_loadGoalFromDoc()
-    self:_initGlobalTrackingForBook()
-    self:_reanchorBookGoals()
+    self:_normalizeAllGoals()
+    self:_rollAllPeriods()
+    self:_reanchorTracking()
+    self:_ensureYearlyDay()
     if self.settings.show_value_in_header then self:addAdditionalHeaderContent() end
     if self.settings.show_value_in_footer then self:addAdditionalFooterContent() end
     self:_refreshStatusBars()
+    UIManager:nextTick(function()
+        if self.ui and self.ui.document then self:_reanchorTracking() end
+    end)
     return false
 end
 
-function ReadingGoal:_reanchorBookGoals()
-    local curr = self:_getPages()
-    if not curr then return end
-    if self.book_daily then
-        self.book_daily.last_known_page = curr
+function ReadingGoal:_persistSettings()
+    if self.settings then
+        G_reader_settings:saveSetting("reading_goal_settings", self.settings)
     end
-    if self.book_weekly then
-        self.book_weekly.last_known_page = curr
+end
+
+function ReadingGoal:onFlushSettings()
+    self:_persistSettings()
+    self:_persistDailyWeeklyToDoc()
+end
+
+function ReadingGoal:_now()
+    return os.time()
+end
+
+function ReadingGoal:_today(timestamp)
+    return os.date("%Y-%m-%d", timestamp or self:_now())
+end
+
+function ReadingGoal:_getWeekStartDate(timestamp)
+    local t = os.date("*t", timestamp or self:_now())
+    local days_since_monday = (t.wday - 2) % 7
+    t.day = t.day - days_since_monday
+    t.hour, t.min, t.sec = 12, 0, 0
+    return os.date("%Y-%m-%d", os.time(t))
+end
+
+function ReadingGoal:_advanceDateKey(key, days)
+    local timestamp = parseDateKey(key)
+    if not timestamp then return nil end
+    local t = os.date("*t", timestamp)
+    t.day = t.day + days
+    t.hour, t.min, t.sec = 12, 0, 0
+    return os.date("%Y-%m-%d", os.time(t))
+end
+
+function ReadingGoal:_nextGoalId(prefix)
+    self.settings.next_goal_id = (tonumber(self.settings.next_goal_id) or 0) + 1
+    return string.format("%s:%d:%d", prefix or "goal", self:_now(), self.settings.next_goal_id)
+end
+
+function ReadingGoal:_historyEntries()
+    if type(self.settings.history) ~= "table" then self.settings.history = {} end
+    return self.settings.history
+end
+
+function ReadingGoal:_recordHistory(entry)
+    if type(entry) ~= "table" or not entry.id then return end
+    local history = self:_historyEntries()
+    for _, saved in ipairs(history) do
+        if saved.id == entry.id then return end
     end
+    entry.recorded_at = entry.recorded_at or self:_now()
+    history[#history + 1] = entry
+    while #history > HISTORY_LIMIT do table.remove(history, 1) end
+    self:_persistSettings()
 end
 
 function ReadingGoal:_repositionInMenu()
@@ -108,20 +188,27 @@ function ReadingGoal:_repositionInMenu()
 end
 
 function ReadingGoal:_statusBarText()
-    if self:goalActive() then
-        return self:remainingProgress()
-    end
+    self:_rollAllPeriods()
+    self:_ensureYearlyDay()
     local parts = {}
+    if self:goalActive() then
+        table.insert(parts, self:remainingProgress())
+    end
     for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do
         local read = self:_getDailyWeeklyRead(dw)
-        local effective = dw.target_pages + (dw.deficit or 0)
-        local suffix = dw.mode == "weekly" and "wk" or "today"
+        local effective = self:_effectivePeriodicTarget(dw)
+        local suffix = dw.mode == "weekly" and "wk" or "day"
+        if dw.scope == "book" then suffix = "book/" .. suffix end
+        if dw.scope == "global" then suffix = "all/" .. suffix end
+        local unit = dw.page_mode == "stable" and "sp" or "pg"
         if read >= effective then
-            table.insert(parts, string.format("✓ %s", suffix))
+            table.insert(parts, string.format("✓ %d/%d%s %s", read, effective, unit, suffix))
         else
-            table.insert(parts, string.format("%d/%d %s", read, effective, suffix))
+            table.insert(parts, string.format("%d/%d%s %s", read, effective, unit, suffix))
         end
     end
+    local yearly = self:_yearlyStatusText()
+    if yearly then table.insert(parts, yearly) end
     if #parts > 0 then
         return table.concat(parts, " | ")
     end
@@ -169,6 +256,7 @@ end
 function ReadingGoal:_ensureFooterEnabled()
     if not self.settings.show_value_in_footer then
         self.settings.show_value_in_footer = true
+        self:_persistSettings()
         self:addAdditionalFooterContent()
     end
 end
@@ -198,10 +286,12 @@ function ReadingGoal:_hasStablePages()
         and self.ui.pagemap:wantsPageLabels()
 end
 
-function ReadingGoal:_getPages()
+function ReadingGoal:_getPages(observed_page)
     if not self.ui then return nil, nil, nil, nil, nil end
-    local curr, total
-    if self.ui.getCurrentPage then
+    local curr = tonumber(observed_page)
+    if curr and curr <= 0 then curr = nil end
+    local total
+    if not curr and self.ui.getCurrentPage then
         local ok, v = pcall(function() return self.ui:getCurrentPage() end)
         if ok and type(v) == "number" and v > 0 then curr = v end
     end
@@ -298,16 +388,38 @@ function ReadingGoal:_checkReminders()
     end
 end
 
-function ReadingGoal:_maybeFireGoal()
+function ReadingGoal:_recordPositionGoal(status)
+    if not self:goalActive() then return end
+    local target
+    if self.goal_type == "percentage" then
+        target = string.format("%d%%", self.goal_percentage)
+    elseif self.goal_type == "stable_page" then
+        target = string.format("%d sp", self.goal_stable_page_idx)
+    else
+        target = string.format("%d pg", self.goal_page)
+    end
+    self:_recordHistory({
+        id = self:_nextGoalId("position-history"),
+        kind = "position",
+        status = status,
+        date = self:_today(),
+        target = target,
+        progress = round(self:_computeGoalProgress(), 1),
+        book = basename(self.ui and self.ui.document and self.ui.document.file),
+    })
+end
+
+function ReadingGoal:_maybeFireGoal(observed_page)
     if not self:goalActive() then
-        self:_trackPages()
+        self:_trackPages(observed_page)
         self:_checkDailyWeeklyReached()
         self:_refreshStatusBars()
         return false
     end
-    local curr, total, _sl, stable_idx, _sc = self:_getPages()
-    self:_trackPages()
+    local curr, total, _sl, stable_idx, _sc = self:_getPages(observed_page)
+    self:_trackPages(observed_page)
     self:_checkReminders()
+    self:_checkDailyWeeklyReached()
 
     local reached = false
     if self.goal_type == "percentage" then
@@ -360,6 +472,7 @@ function ReadingGoal:checkGoal()
 end
 
 function ReadingGoal:setGoal(value, goal_type)
+    if self:goalActive() then self:_recordPositionGoal("replaced") end
     local curr, total, _sl, stable_idx, _sc = self:_getPages()
 
     self.goal_type = goal_type
@@ -500,16 +613,14 @@ function ReadingGoal:_loadGoalFromDoc()
     self.reminder_interval = tonumber(data.reminder_interval) or 25
     self.reminders_fired = data.reminders_fired or {}
 
-    -- migrate old single daily_weekly into the correct slot
-    if data.daily_weekly and not data.book_daily and not data.book_weekly then
-        if data.daily_weekly.mode == "weekly" then
+    self.book_daily = data.book_daily
+    self.book_weekly = data.book_weekly
+    if data.daily_weekly then
+        if data.daily_weekly.mode == "weekly" and not self.book_weekly then
             self.book_weekly = data.daily_weekly
-        else
+        elseif data.daily_weekly.mode ~= "weekly" and not self.book_daily then
             self.book_daily = data.daily_weekly
         end
-    else
-        self.book_daily = data.book_daily
-        self.book_weekly = data.book_weekly
     end
 
     if self:goalActive() then
@@ -534,199 +645,328 @@ function ReadingGoal:_resetGoalState()
     UIManager:unschedule(self.checkGoal, self)
 end
 
-function ReadingGoal:_today()
-    return os.date("%Y-%m-%d")
+function ReadingGoal:_periodKey(dw)
+    return dw and dw.mode == "weekly" and self:_getWeekStartDate() or self:_today()
 end
 
-function ReadingGoal:_getWeekStartDate()
-    local t = os.date("*t")
-    local days_since_monday = (t.wday - 2) % 7
-    t.day = t.day - days_since_monday
-    return os.date("%Y-%m-%d", os.time(t))
+function ReadingGoal:_scheduleProgressReconcile()
+    if self._progress_reconcile_scheduled then return end
+    self._progress_reconcile_scheduled = true
+    UIManager:nextTick(function()
+        self._progress_reconcile_scheduled = false
+        if self.ui and self.ui.document then self:_maybeFireGoal() end
+    end)
+end
+
+function ReadingGoal:_normalizePeriodicGoal(dw, scope, mode)
+    if type(dw) ~= "table" or (tonumber(dw.target_pages) or 0) <= 0 then return nil end
+    dw.scope = scope
+    dw.mode = mode
+    dw.target_pages = math.max(1, math.floor(tonumber(dw.target_pages) + 0.5))
+    dw.page_mode = (dw.page_mode == "stable" or dw.use_stable_pages) and "stable" or "normal"
+    if type(dw.log) ~= "table" then
+        dw.log = type(dw.tracking) == "table" and dw.tracking or {}
+    end
+    for _, period in pairs(dw.log) do
+        if type(period) == "table" then
+            if period.pages_read == nil and period.start_page and period.end_page then
+                period.pages_read = math.max(0, period.end_page - period.start_page)
+            end
+            period.pages_read = math.max(0, tonumber(period.pages_read) or 0)
+        end
+    end
+    if not dw.goal_id then dw.goal_id = self:_nextGoalId(scope .. "-" .. mode) end
+    if type(dw.archived_periods) ~= "table" then dw.archived_periods = {} end
+    if scope == "global" and type(dw.last_known_pages) ~= "table" then
+        dw.last_known_pages = {}
+    end
+    return dw
+end
+
+function ReadingGoal:_normalizeAllGoals()
+    self.book_daily = self:_normalizePeriodicGoal(self.book_daily, "book", "daily")
+    self.book_weekly = self:_normalizePeriodicGoal(self.book_weekly, "book", "weekly")
+    self.settings.global_daily = self:_normalizePeriodicGoal(self.settings.global_daily, "global", "daily")
+    self.settings.global_weekly = self:_normalizePeriodicGoal(self.settings.global_weekly, "global", "weekly")
+    self:_normalizeYearlyChallenge()
+    self:_persistDailyWeeklyToDoc()
+    self:_persistSettings()
 end
 
 function ReadingGoal:_getAllActiveDailyWeekly()
     local result = {}
-    if self.book_daily and self.book_daily.target_pages and self.book_daily.target_pages > 0 then
-        table.insert(result, self.book_daily)
+    local function add(dw)
+        if dw and (tonumber(dw.target_pages) or 0) > 0 then result[#result + 1] = dw end
     end
-    if self.book_weekly and self.book_weekly.target_pages and self.book_weekly.target_pages > 0 then
-        table.insert(result, self.book_weekly)
-    end
-    local gd = self.settings.global_daily
-    if gd and gd.target_pages and gd.target_pages > 0 then
-        table.insert(result, gd)
-    end
-    local gw = self.settings.global_weekly
-    if gw and gw.target_pages and gw.target_pages > 0 then
-        table.insert(result, gw)
-    end
+    add(self.book_daily)
+    add(self.book_weekly)
+    add(self.settings.global_daily)
+    add(self.settings.global_weekly)
     return result
 end
 
 function ReadingGoal:_getActiveDailyWeekly()
-    local all = self:_getAllActiveDailyWeekly()
-    return all[1]
+    return self:_getAllActiveDailyWeekly()[1]
 end
 
 function ReadingGoal:_dailyWeeklyActive()
     return #self:_getAllActiveDailyWeekly() > 0
 end
 
-function ReadingGoal:_getDailyWeeklyRead(dw)
-    if not dw then return 0 end
-    local key
-    if dw.mode == "weekly" then
-        key = self:_getWeekStartDate()
-    else
-        key = self:_today()
+function ReadingGoal:_hasAnyGoal()
+    return self:goalActive() or self:_dailyWeeklyActive() or self:_yearlyActive()
+end
+
+function ReadingGoal:_periodStepCount(from_key, to_key, mode)
+    local from_time, to_time = parseDateKey(from_key), parseDateKey(to_key)
+    if not from_time or not to_time or to_time <= from_time then return 0 end
+    local days = math.floor(os.difftime(to_time, from_time) / 86400 + 0.5)
+    return mode == "weekly" and math.floor(days / 7) or days
+end
+
+function ReadingGoal:_archivePeriodicPeriod(dw, key, status_override)
+    if not dw or not key or not dw.log or not dw.log[key] then return end
+    dw.archived_periods = dw.archived_periods or {}
+    local archive_key = key .. (status_override and (":" .. status_override) or "")
+    if dw.archived_periods[archive_key] then return end
+    local period = dw.log[key]
+    local read = math.max(0, tonumber(period.pages_read) or 0)
+    local effective = math.max(1, tonumber(period.effective_target) or tonumber(dw.target_pages) or 1)
+    self:_recordHistory({
+        id = "period:" .. tostring(dw.goal_id) .. ":" .. archive_key,
+        kind = "periodic",
+        status = status_override or (read >= effective and "reached" or "missed"),
+        date = key,
+        scope = dw.scope,
+        mode = dw.mode,
+        page_mode = dw.page_mode,
+        target = tonumber(dw.target_pages) or 0,
+        effective_target = effective,
+        read = read,
+        book = dw.book_name or basename(dw.book_path),
+    })
+    dw.archived_periods[archive_key] = true
+end
+
+function ReadingGoal:_ensurePeriodicPeriod(dw)
+    if not dw then return nil, false end
+    dw.log = dw.log or {}
+    local current_key = self:_periodKey(dw)
+    local current = dw.log[current_key]
+    if current then
+        current.pages_read = math.max(0, tonumber(current.pages_read) or 0)
+        current.carry_in = math.max(0, tonumber(current.carry_in) or tonumber(dw.deficit) or 0)
+        current.effective_target = math.max(1,
+            tonumber(current.effective_target) or ((tonumber(dw.target_pages) or 0) + current.carry_in))
+        dw.deficit = current.carry_in
+        return current, false
     end
-    local log = dw.log or dw.tracking
-    if log and log[key] then
-        if log[key].pages_read then
-            return math.max(0, log[key].pages_read)
-        elseif log[key].start_page and log[key].end_page then
-            return math.max(0, log[key].end_page - log[key].start_page)
+
+    local latest_key
+    for key in pairs(dw.log) do
+        if parseDateKey(key) and key < current_key and (not latest_key or key > latest_key) then
+            latest_key = key
         end
     end
-    return 0
+
+    local carry = math.max(0, tonumber(dw.deficit) or 0)
+    if latest_key then
+        local steps = self:_periodStepCount(latest_key, current_key, dw.mode)
+        if steps > MAX_PERIOD_ROLLOVER then
+            local previous = dw.log[latest_key]
+            previous.pages_read = math.max(0, tonumber(previous.pages_read) or 0)
+            previous.effective_target = math.max(1,
+                tonumber(previous.effective_target) or ((tonumber(dw.target_pages) or 0) + carry))
+            self:_archivePeriodicPeriod(dw, latest_key)
+            carry = math.max(0, previous.effective_target - previous.pages_read)
+                + (tonumber(dw.target_pages) or 0) * (steps - 1)
+        else
+            local key = latest_key
+            while key and key < current_key do
+                local previous = dw.log[key] or {
+                    pages_read = 0,
+                    carry_in = carry,
+                    effective_target = (tonumber(dw.target_pages) or 0) + carry,
+                }
+                dw.log[key] = previous
+                previous.pages_read = math.max(0, tonumber(previous.pages_read) or 0)
+                previous.carry_in = math.max(0, tonumber(previous.carry_in) or carry)
+                previous.effective_target = math.max(1,
+                    tonumber(previous.effective_target) or ((tonumber(dw.target_pages) or 0) + previous.carry_in))
+                self:_archivePeriodicPeriod(dw, key)
+                carry = math.max(0, previous.effective_target - previous.pages_read)
+                local next_key = self:_advanceDateKey(key, dw.mode == "weekly" and 7 or 1)
+                if not next_key or next_key > current_key then break end
+                key = next_key
+                if key < current_key and not dw.log[key] then
+                    dw.log[key] = {
+                        pages_read = 0,
+                        carry_in = carry,
+                        effective_target = (tonumber(dw.target_pages) or 0) + carry,
+                    }
+                end
+            end
+        end
+    end
+
+    current = {
+        pages_read = 0,
+        carry_in = carry,
+        effective_target = math.max(1, (tonumber(dw.target_pages) or 0) + carry),
+    }
+    dw.log[current_key] = current
+    dw.deficit = carry
+    self:_pruneLogs(dw)
+    return current, true
+end
+
+function ReadingGoal:_rollAllPeriods()
+    local changed = false
+    for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do
+        local _, rolled = self:_ensurePeriodicPeriod(dw)
+        changed = changed or rolled
+    end
+    if changed then
+        self:_persistDailyWeeklyToDoc()
+        self:_persistSettings()
+    end
+end
+
+function ReadingGoal:_getDailyWeeklyRead(dw)
+    if not dw then return 0 end
+    local period, changed = self:_ensurePeriodicPeriod(dw)
+    if changed then
+        self:_persistDailyWeeklyToDoc()
+        self:_persistSettings()
+    end
+    return period and math.max(0, tonumber(period.pages_read) or 0) or 0
+end
+
+function ReadingGoal:_effectivePeriodicTarget(dw)
+    local period = dw and self:_ensurePeriodicPeriod(dw)
+    return period and math.max(1, tonumber(period.effective_target) or tonumber(dw.target_pages) or 1) or 0
+end
+
+function ReadingGoal:_trackingPosition(dw, normal_page, stable_page)
+    if not dw then return nil end
+    if dw.page_mode == "stable" then return tonumber(stable_page) end
+    return tonumber(normal_page)
+end
+
+function ReadingGoal:_reanchorTracking()
+    local curr, _total, _label, stable_idx, _stable_count = self:_getPages()
+    local book_path = self.ui and self.ui.document and self.ui.document.file
+    local function reanchorBook(dw)
+        local position = self:_trackingPosition(dw, curr, stable_idx)
+        if dw and position then dw.last_known_page = position end
+    end
+    reanchorBook(self.book_daily)
+    reanchorBook(self.book_weekly)
+    if book_path then
+        local function reanchorGlobal(dw)
+            local position = self:_trackingPosition(dw, curr, stable_idx)
+            if dw and position then
+                dw.last_known_pages = dw.last_known_pages or {}
+                dw.last_known_pages[book_path] = position
+            end
+        end
+        reanchorGlobal(self.settings.global_daily)
+        reanchorGlobal(self.settings.global_weekly)
+    end
+    self:_reanchorYearlyBook(curr, _total, stable_idx, _stable_count)
+    self:_persistDailyWeeklyToDoc()
+    self:_persistSettings()
 end
 
 function ReadingGoal:_initGlobalTrackingForBook()
-    local book_path = self.ui.document and self.ui.document.file
-    if not book_path then return end
-    local curr = self:_getPages()
-    if not curr then return end
-    for _, gdw in ipairs({self.settings.global_daily, self.settings.global_weekly}) do
-        if gdw and gdw.target_pages and gdw.target_pages > 0 then
-            gdw.last_known_pages = gdw.last_known_pages or {}
-            gdw.last_known_pages[book_path] = curr
-        end
-    end
+    self:_reanchorTracking()
 end
 
-function ReadingGoal:_trackPages()
-    local curr = self:_getPages()
+function ReadingGoal:_trackPages(observed_page)
+    local has_book_goal = self.book_daily ~= nil or self.book_weekly ~= nil
+    local has_global_goal = self.settings.global_daily ~= nil or self.settings.global_weekly ~= nil
+    local has_yearly_goal = self:_yearlyActive()
+    if not has_book_goal and not has_global_goal and not has_yearly_goal then return end
+    local curr, total, _label, stable_idx, stable_count = self:_getPages(observed_page)
     if not curr then return end
     local book_path = self.ui.document and self.ui.document.file
-    self:_trackBookGoal(self.book_daily, curr)
-    self:_trackBookGoal(self.book_weekly, curr)
-    self:_trackGlobalGoal(self.settings.global_daily, curr, book_path)
-    self:_trackGlobalGoal(self.settings.global_weekly, curr, book_path)
-    self:_persistDailyWeeklyToDoc()
+    self:_trackBookGoal(self.book_daily, curr, stable_idx)
+    self:_trackBookGoal(self.book_weekly, curr, stable_idx)
+    self:_trackGlobalGoal(self.settings.global_daily, curr, stable_idx, book_path)
+    self:_trackGlobalGoal(self.settings.global_weekly, curr, stable_idx, book_path)
+    self:_trackYearlyChallenge(curr, total, stable_idx, stable_count, book_path)
+    if has_book_goal then self:_persistDailyWeeklyToDoc() end
+    if has_global_goal or has_yearly_goal then self:_persistSettings() end
 end
 
-function ReadingGoal:_trackBookGoal(dw, curr)
-    if not dw or not dw.target_pages or dw.target_pages <= 0 then return end
-
-    dw.last_known_page = dw.last_known_page or curr
-    dw.log = dw.log or {}
-
-    local key
-    if dw.mode == "weekly" then
-        key = self:_getWeekStartDate()
-    else
-        key = self:_today()
-    end
-
-    if not dw.log[key] then
-        self:_computeDeficit(dw, key)
-        dw.log[key] = { pages_read = 0 }
-    end
-
-    local effective = dw.target_pages + (dw.deficit or 0)
-    if (dw.log[key].pages_read or 0) >= effective then
-        dw.last_known_page = curr
+function ReadingGoal:_trackBookGoal(dw, curr, stable_idx)
+    if not dw then return end
+    local position = self:_trackingPosition(dw, curr, stable_idx)
+    if not position then return end
+    local period = self:_ensurePeriodicPeriod(dw)
+    local last = tonumber(dw.last_known_page)
+    if not last then
+        dw.last_known_page = position
         return
     end
-
-    local last = dw.last_known_page
-    if last and curr ~= last then
-        local delta = curr - last
-        dw.log[key].pages_read = math.max(0, (dw.log[key].pages_read or 0) + delta)
+    if position > last then
+        period.pages_read = math.max(0, tonumber(period.pages_read) or 0) + (position - last)
+        dw.last_known_page = position
     end
-    dw.last_known_page = curr
 end
 
-function ReadingGoal:_trackGlobalGoal(gdw, curr, book_path)
-    if not gdw or not gdw.target_pages or gdw.target_pages <= 0 then return end
-    if not book_path then return end
-
-    gdw.last_known_pages = gdw.last_known_pages or {}
-    gdw.log = gdw.log or {}
-    local last = gdw.last_known_pages[book_path]
-
-    local key
-    if gdw.mode == "weekly" then
-        key = self:_getWeekStartDate()
-    else
-        key = self:_today()
-    end
-
-    if not gdw.log[key] then
-        self:_computeDeficit(gdw, key)
-        gdw.log[key] = { pages_read = 0 }
-    end
-
-    local effective = gdw.target_pages + (gdw.deficit or 0)
-    if (gdw.log[key].pages_read or 0) >= effective then
-        gdw.last_known_pages[book_path] = curr
+function ReadingGoal:_trackGlobalGoal(dw, curr, stable_idx, book_path)
+    if not dw or not book_path then return end
+    local position = self:_trackingPosition(dw, curr, stable_idx)
+    if not position then return end
+    dw.last_known_pages = dw.last_known_pages or {}
+    local period = self:_ensurePeriodicPeriod(dw)
+    local last = tonumber(dw.last_known_pages[book_path])
+    if not last then
+        dw.last_known_pages[book_path] = position
         return
     end
-
-    if last and curr ~= last then
-        local delta = curr - last
-        gdw.log[key].pages_read = math.max(0, (gdw.log[key].pages_read or 0) + delta)
+    if position > last then
+        period.pages_read = math.max(0, tonumber(period.pages_read) or 0) + (position - last)
+        dw.last_known_pages[book_path] = position
     end
-
-    gdw.last_known_pages[book_path] = curr
-    self:_pruneLogs(gdw)
 end
 
 function ReadingGoal:_checkDailyWeeklyReached()
-    for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do
+    local changed = false
+    local goals = self:_getAllActiveDailyWeekly()
+    for goal_index = 1, #goals do
+        local dw = goals[goal_index]
         local read = self:_getDailyWeeklyRead(dw)
-        local effective = dw.target_pages + (dw.deficit or 0)
-        local key = dw.mode == "weekly" and self:_getWeekStartDate() or self:_today()
+        local effective = self:_effectivePeriodicTarget(dw)
+        local key = self:_periodKey(dw)
         if read >= effective and dw.reached_shown ~= key then
             dw.reached_shown = key
+            changed = true
             local period_label = dw.mode == "weekly" and _("Weekly") or _("Daily")
+            local unit = dw.page_mode == "stable" and _("stable pages") or _("pages")
             UIManager:show(InfoMessage:new{
-                text = T(_("%1 goal reached! (%2/%3 pages)"), period_label, read, dw.target_pages),
+                text = T(_("%1 goal reached! (%2/%3 %4)"), period_label, read, effective, unit),
                 timeout = 5,
             })
         end
     end
+    if changed then
+        self:_persistDailyWeeklyToDoc()
+        self:_persistSettings()
+    end
 end
 
-function ReadingGoal:_computeDeficit(dw, current_key)
-    dw.deficit = dw.deficit or 0
-    local prev_key, prev_data
-    for k, v in pairs(dw.log or {}) do
-        if k < current_key and (not prev_key or k > prev_key) then
-            prev_key = k
-            prev_data = v
-        end
-    end
-    if prev_data then
-        local read = prev_data.pages_read or 0
-        local shortfall = (dw.target_pages or 0) - read
-        if shortfall > 0 then
-            dw.deficit = dw.deficit + shortfall
-        end
-    end
+function ReadingGoal:_computeDeficit(dw)
+    local period = dw and self:_ensurePeriodicPeriod(dw)
+    if period then dw.deficit = math.max(0, tonumber(period.carry_in) or 0) end
 end
 
 function ReadingGoal:_pruneLogs(dw)
-    local cutoff
-    if dw.mode == "weekly" then
-        cutoff = os.date("%Y-%m-%d", os.time() - 56 * 86400)
-    else
-        cutoff = os.date("%Y-%m-%d", os.time() - 30 * 86400)
-    end
-    if dw.log then
-        for k in pairs(dw.log) do
-            if k < cutoff then dw.log[k] = nil end
+    local cutoff = os.date("%Y-%m-%d", self:_now() - (dw.mode == "weekly" and 364 or 90) * 86400)
+    for key in pairs(dw.log or {}) do
+        if key < cutoff and dw.archived_periods and dw.archived_periods[key] then
+            dw.log[key] = nil
         end
     end
 end
@@ -736,13 +976,266 @@ function ReadingGoal:_persistDailyWeeklyToDoc()
     local existing = self.ui.doc_settings:readSetting("reading_goal") or {}
     existing.book_daily = self.book_daily
     existing.book_weekly = self.book_weekly
+    existing.daily_weekly = nil
     self.ui.doc_settings:saveSetting("reading_goal", existing)
 end
 
-function ReadingGoal:onPageUpdate() return self:_maybeFireGoal() end
-function ReadingGoal:onGotoPage() return self:_maybeFireGoal() end
-function ReadingGoal:onPosUpdate() return self:_maybeFireGoal() end
-function ReadingGoal:onUpdatePos() return self:_maybeFireGoal() end
+function ReadingGoal:_normalizeYearlyChallenge()
+    local challenge = self.settings.yearly_challenge
+    if type(challenge) ~= "table" or (tonumber(challenge.target_books) or 0) <= 0 then
+        self.settings.yearly_challenge = nil
+        return nil
+    end
+    challenge.target_books = math.max(1, math.floor(tonumber(challenge.target_books) + 0.5))
+    challenge.year = tonumber(challenge.year) or tonumber(os.date("%Y", self:_now()))
+    challenge.total_points = math.max(0, tonumber(challenge.total_points) or 0)
+    challenge.books_finished = math.max(0, tonumber(challenge.books_finished) or 0)
+    challenge.books = type(challenge.books) == "table" and challenge.books or {}
+    challenge.daily_log = type(challenge.daily_log) == "table" and challenge.daily_log or {}
+    challenge.archived_days = type(challenge.archived_days) == "table" and challenge.archived_days or {}
+    if not challenge.goal_id then challenge.goal_id = self:_nextGoalId("yearly") end
+    return challenge
+end
+
+function ReadingGoal:_yearlyActive()
+    local challenge = self:_normalizeYearlyChallenge()
+    return challenge ~= nil and challenge.active ~= false
+end
+
+function ReadingGoal:_daysRemainingInYear(year)
+    local now = self:_now()
+    local today = os.date("*t", now)
+    today.hour, today.min, today.sec = 12, 0, 0
+    local today_time = os.time(today)
+    local end_time = os.time({ year = year, month = 12, day = 31, hour = 12, min = 0, sec = 0 })
+    if end_time < today_time then return 0 end
+    return math.floor(os.difftime(end_time, today_time) / 86400 + 0.5) + 1
+end
+
+function ReadingGoal:_archiveYearlyDay(challenge, key)
+    local day = challenge and challenge.daily_log and challenge.daily_log[key]
+    if not day or challenge.archived_days[key] then return end
+    local read = math.max(0, tonumber(day.points) or 0)
+    local target = math.max(0, tonumber(day.target_points) or 0)
+    self:_recordHistory({
+        id = "yearly-day:" .. tostring(challenge.goal_id) .. ":" .. key,
+        kind = "yearly-day",
+        status = read >= target and "reached" or "missed",
+        date = key,
+        read = round(read, 1),
+        target = round(target, 1),
+        target_books = challenge.target_books,
+    })
+    challenge.archived_days[key] = true
+end
+
+function ReadingGoal:_archiveYearlySummary(status)
+    local challenge = self:_normalizeYearlyChallenge()
+    if not challenge then return end
+    self:_recordHistory({
+        id = "yearly:" .. tostring(challenge.goal_id) .. ":" .. tostring(status),
+        kind = "yearly",
+        status = status,
+        date = self:_today(),
+        target_books = challenge.target_books,
+        read = round((tonumber(challenge.total_points) or 0) / 100, 2),
+        books_finished = tonumber(challenge.books_finished) or 0,
+    })
+end
+
+function ReadingGoal:_ensureYearlyDay()
+    local challenge = self:_normalizeYearlyChallenge()
+    if not challenge or challenge.active == false then return nil end
+    local current_year = tonumber(os.date("%Y", self:_now()))
+    for key in pairs(challenge.daily_log) do
+        if key < self:_today() then self:_archiveYearlyDay(challenge, key) end
+    end
+    if current_year > challenge.year then
+        self:_archiveYearlySummary("expired")
+        challenge.active = false
+        self:_persistSettings()
+        return nil
+    end
+    if current_year < challenge.year then return nil end
+    local key = self:_today()
+    if not challenge.daily_log[key] then
+        local remaining = math.max(0, challenge.target_books * 100 - challenge.total_points)
+        local days_left = math.max(1, self:_daysRemainingInYear(challenge.year))
+        challenge.daily_log[key] = {
+            points = 0,
+            target_points = remaining / days_left,
+        }
+        self:_persistSettings()
+    end
+    return challenge.daily_log[key]
+end
+
+function ReadingGoal:_yearlyFraction(curr, total, stable_idx, stable_count)
+    if stable_idx and stable_count and stable_count > 0 then
+        return math.max(0, math.min(1, stable_idx / stable_count)), "stable"
+    end
+    if curr and total and total > 0 then
+        return math.max(0, math.min(1, curr / total)), "normal"
+    end
+    return nil, nil
+end
+
+function ReadingGoal:_yearlyInitialBaseline(curr, stable_idx, mode, fraction)
+    local position = mode == "stable" and tonumber(stable_idx) or tonumber(curr)
+    if position and position <= 1 then return 0 end
+    return fraction
+end
+
+function ReadingGoal:_reanchorYearlyBook(curr, total, stable_idx, stable_count)
+    if not self:_yearlyActive() then return end
+    local book_path = self.ui and self.ui.document and self.ui.document.file
+    if not book_path then return end
+    local fraction, mode = self:_yearlyFraction(curr, total, stable_idx, stable_count)
+    if not fraction then return end
+    local challenge = self.settings.yearly_challenge
+    local state = challenge.books[book_path]
+    if not state then
+        local baseline = self:_yearlyInitialBaseline(curr, stable_idx, mode, fraction)
+        challenge.books[book_path] = {
+            baseline_fraction = baseline,
+            max_fraction = baseline,
+            mode = mode,
+            completed = baseline > 0 and fraction >= 0.999,
+        }
+    else
+        state.mode = mode
+        state.max_fraction = math.max(tonumber(state.max_fraction) or fraction, fraction)
+        state.baseline_fraction = tonumber(state.baseline_fraction) or fraction
+    end
+end
+
+function ReadingGoal:_trackYearlyChallenge(curr, total, stable_idx, stable_count, book_path)
+    if not self:_yearlyActive() or not book_path then return end
+    local day = self:_ensureYearlyDay()
+    if not day then return end
+    local fraction, mode = self:_yearlyFraction(curr, total, stable_idx, stable_count)
+    if not fraction then return end
+    local challenge = self.settings.yearly_challenge
+    local state = challenge.books[book_path]
+    if not state then
+        local baseline = self:_yearlyInitialBaseline(curr, stable_idx, mode, fraction)
+        state = {
+            baseline_fraction = baseline,
+            max_fraction = baseline,
+            mode = mode,
+            completed = baseline > 0 and fraction >= 0.999,
+        }
+        challenge.books[book_path] = state
+    end
+    if state.mode ~= mode then
+        state.mode = mode
+        state.baseline_fraction = fraction
+        state.max_fraction = fraction
+        return
+    end
+    local previous_max = tonumber(state.max_fraction) or fraction
+    if fraction > previous_max then
+        local points = (fraction - previous_max) * 100
+        state.max_fraction = fraction
+        state.credited_points = (tonumber(state.credited_points) or 0) + points
+        day.points = (tonumber(day.points) or 0) + points
+        challenge.total_points = (tonumber(challenge.total_points) or 0) + points
+    end
+    if fraction >= 0.999 and not state.completed then
+        state.completed = true
+        challenge.books_finished = (tonumber(challenge.books_finished) or 0) + 1
+    end
+    if challenge.total_points >= challenge.target_books * 100 and challenge.active ~= false then
+        self:_archiveYearlyDay(challenge, self:_today())
+        challenge.active = false
+        challenge.completed_at = self:_now()
+        self:_archiveYearlySummary("reached")
+        UIManager:show(InfoMessage:new{
+            text = _("Yearly books goal reached!"),
+            timeout = 5,
+        })
+    end
+end
+
+function ReadingGoal:_yearlyStatusText()
+    if not self:_yearlyActive() then return nil end
+    local day = self:_ensureYearlyDay()
+    if not day then return nil end
+    local read = round(tonumber(day.points) or 0, 1)
+    local target = round(tonumber(day.target_points) or 0, 1)
+    if read >= target then
+        return string.format("✓ %.1f/%.1f%% yr", read, target)
+    end
+    return string.format("%.1f/%.1f%% yr", read, target)
+end
+
+function ReadingGoal:_setYearlyChallenge(target_books)
+    target_books = tonumber(target_books)
+    if not target_books or target_books <= 0 then return false end
+    if self:_yearlyActive() then
+        self:_archiveYearlyDay(self.settings.yearly_challenge, self:_today())
+        self:_archiveYearlySummary("replaced")
+    end
+    local year = tonumber(os.date("%Y", self:_now()))
+    self.settings.yearly_challenge = {
+        goal_id = self:_nextGoalId("yearly"),
+        target_books = math.max(1, math.floor(target_books + 0.5)),
+        year = year,
+        active = true,
+        started_at = self:_now(),
+        total_points = 0,
+        books_finished = 0,
+        books = {},
+        daily_log = {},
+        archived_days = {},
+    }
+    self:_ensureYearlyDay()
+    local curr, total, _label, stable_idx, stable_count = self:_getPages()
+    self:_reanchorYearlyBook(curr, total, stable_idx, stable_count)
+    self:_ensureFooterEnabled()
+    self:_persistSettings()
+    self:update_status_bars()
+    return true
+end
+
+function ReadingGoal:_stopYearlyChallenge(touchmenu_instance)
+    if self:_yearlyActive() then
+        self:_archiveYearlyDay(self.settings.yearly_challenge, self:_today())
+        self:_archiveYearlySummary("stopped")
+        self.settings.yearly_challenge.active = false
+        self:_persistSettings()
+        self:update_status_bars()
+        UIManager:show(InfoMessage:new{ text = _("Yearly books goal stopped") })
+        if touchmenu_instance then touchmenu_instance:updateItems() end
+    end
+end
+
+function ReadingGoal:onPageUpdate(pageno)
+    if not self:_hasAnyGoal() then return false end
+    self:_maybeFireGoal(pageno)
+    self:_scheduleProgressReconcile()
+    return false
+end
+
+function ReadingGoal:onGotoPage(pageno)
+    if not self:_hasAnyGoal() then return false end
+    self:_maybeFireGoal(pageno)
+    self:_scheduleProgressReconcile()
+    return false
+end
+
+function ReadingGoal:onPosUpdate(_pos, pageno)
+    if not self:_hasAnyGoal() then return false end
+    self:_maybeFireGoal(pageno)
+    self:_scheduleProgressReconcile()
+    return false
+end
+
+function ReadingGoal:onUpdatePos()
+    if not self:_hasAnyGoal() then return false end
+    self:_scheduleProgressReconcile()
+    return false
+end
 
 function ReadingGoal:addCheckboxes(widget)
     widget:addWidget(CheckButton:new{
@@ -751,6 +1244,7 @@ function ReadingGoal:addCheckboxes(widget)
         parent = widget,
         callback = function()
             self.settings.show_value_in_header = not self.settings.show_value_in_header or nil
+            self:_persistSettings()
             if self.settings.show_value_in_header then self:addAdditionalHeaderContent()
             else self:removeAdditionalHeaderContent() end
         end,
@@ -761,6 +1255,7 @@ function ReadingGoal:addCheckboxes(widget)
         parent = widget,
         callback = function()
             self.settings.show_value_in_footer = not self.settings.show_value_in_footer or nil
+            self:_persistSettings()
             if self.settings.show_value_in_footer then self:addAdditionalFooterContent()
             else self:removeAdditionalFooterContent() end
         end,
@@ -771,7 +1266,9 @@ function ReadingGoal:addToMainMenu(menu_items)
     menu_items.reading_goal = {
         sorting_hint = "tools",
         text = _("Reading goal"),
-        checked_func = function() return self:goalActive() or self:_dailyWeeklyActive() end,
+        checked_func = function()
+            return self:goalActive() or self:_dailyWeeklyActive() or self:_yearlyActive()
+        end,
         sub_item_table = {
             {
                 text_func = function()
@@ -845,14 +1342,18 @@ function ReadingGoal:addToMainMenu(menu_items)
                             local read = self:_getDailyWeeklyRead(dw)
                             table.insert(parts, string.format("%d/%d", read, dw.target_pages))
                         end
-                        return T(_("Daily/Weekly goals (%1)"), table.concat(parts, ", "))
+                        return T(_("Recurring goals (%1)"), table.concat(parts, ", "))
                     end
-                    return _("Daily/Weekly goals")
+                    if self:_yearlyActive() then return _("Recurring goals (yearly active)") end
+                    return _("Recurring goals")
                 end,
                 sub_item_table = {
                     {
                         text_func = function()
-                            if self.book_daily and self.book_daily.target_pages and self.book_daily.target_pages > 0 then
+                            if self.book_daily
+                                and self.book_daily.target_pages
+                                and self.book_daily.target_pages > 0
+                            then
                                 local read = self:_getDailyWeeklyRead(self.book_daily)
                                 return T(_("Set daily goal (this book) (%1/%2)"), read, self.book_daily.target_pages)
                             end
@@ -863,7 +1364,10 @@ function ReadingGoal:addToMainMenu(menu_items)
                     },
                     {
                         text_func = function()
-                            if self.book_weekly and self.book_weekly.target_pages and self.book_weekly.target_pages > 0 then
+                            if self.book_weekly
+                                and self.book_weekly.target_pages
+                                and self.book_weekly.target_pages > 0
+                            then
                                 local read = self:_getDailyWeeklyRead(self.book_weekly)
                                 return T(_("Set weekly goal (this book) (%1/%2)"), read, self.book_weekly.target_pages)
                             end
@@ -899,9 +1403,31 @@ function ReadingGoal:addToMainMenu(menu_items)
                         separator = true,
                     },
                     {
-                        text = _("View progress"),
+                        text = _("View progress and history"),
                         keep_menu_open = true,
                         callback = function() self:_showDailyWeeklyProgress() end,
+                    },
+                    {
+                        text_func = function()
+                            local challenge = self:_normalizeYearlyChallenge()
+                            if challenge and challenge.active ~= false then
+                                local day = self:_ensureYearlyDay()
+                                local current = round((challenge.total_points or 0) / 100, 2)
+                                local daily = day and round(day.target_points or 0, 1) or 0
+                                return T(_("Set yearly books goal (%1/%2 books · %3% today)"),
+                                    current, challenge.target_books, daily)
+                            end
+                            return _("Set yearly books goal")
+                        end,
+                        keep_menu_open = true,
+                        callback = function(tmi) self:_showYearlyChallengeDialog(tmi) end,
+                        separator = true,
+                    },
+                    {
+                        text = _("Stop yearly books goal"),
+                        keep_menu_open = true,
+                        enabled_func = function() return self:_yearlyActive() end,
+                        callback = function(tmi) self:_stopYearlyChallenge(tmi) end,
                     },
                     {
                         text = _("Stop daily/weekly goals"),
@@ -1113,6 +1639,7 @@ end
 
 function ReadingGoal:onStopGoal(touchmenu_instance)
     if self:goalActive() then
+        self:_recordPositionGoal("stopped")
         self.last_goal_percentage = 0
         self:unscheduleGoal()
         if touchmenu_instance then
@@ -1126,15 +1653,17 @@ end
 
 ReadingGoal.goal_callback = function(self)
     if not self:goalActive() then return end
+    local repeat_percentage = self.last_goal_percentage
+    self:_recordPositionGoal("reached")
     local tip_text = _("Goal reached!")
-    if self.last_goal_percentage > 0 then
+    if repeat_percentage > 0 then
         local box
         box = ConfirmBox:new{
             text = tip_text,
             ok_text = _("Repeat"),
             ok_callback = function()
                 UIManager:close(box)
-                self:setGoal(self.last_goal_percentage, "percentage")
+                self:setGoal(repeat_percentage, "percentage")
             end,
             cancel_text = _("Done"),
             cancel_callback = function()
@@ -1147,6 +1676,78 @@ ReadingGoal.goal_callback = function(self)
         UIManager:show(InfoMessage:new{ text = tip_text })
     end
     self:unscheduleGoal()
+end
+
+function ReadingGoal:_getPeriodicGoal(scope, period)
+    if scope == "book" then
+        if period == "weekly" then return self.book_weekly end
+        return self.book_daily
+    end
+    if period == "weekly" then return self.settings.global_weekly end
+    return self.settings.global_daily
+end
+
+function ReadingGoal:_assignPeriodicGoal(scope, period, value)
+    if scope == "book" then
+        if period == "weekly" then self.book_weekly = value
+        else self.book_daily = value end
+    else
+        if period == "weekly" then self.settings.global_weekly = value
+        else self.settings.global_daily = value end
+    end
+end
+
+function ReadingGoal:_setPeriodicGoal(scope, period, target, page_mode)
+    target = tonumber(target)
+    if not target or target <= 0 then return false end
+    target = math.max(1, math.floor(target + 0.5))
+    page_mode = page_mode == "stable" and "stable" or "normal"
+    if page_mode == "stable" and not self:_hasStablePages() then return false end
+
+    local previous = self:_getPeriodicGoal(scope, period)
+    if previous then
+        self:_normalizePeriodicGoal(previous, scope, period)
+        self:_archivePeriodicPeriod(previous, self:_periodKey(previous), "replaced")
+    end
+
+    local curr, _total, _label, stable_idx = self:_getPages()
+    local position = curr
+    if page_mode == "stable" then position = stable_idx end
+    local key = period == "weekly" and self:_getWeekStartDate() or self:_today()
+    local dw = {
+        goal_id = self:_nextGoalId(scope .. "-" .. period),
+        scope = scope,
+        mode = period,
+        page_mode = page_mode,
+        target_pages = target,
+        start_date = self:_today(),
+        deficit = 0,
+        log = {
+            [key] = {
+                pages_read = 0,
+                carry_in = 0,
+                effective_target = target,
+            },
+        },
+        archived_periods = {},
+    }
+
+    local book_path = self.ui and self.ui.document and self.ui.document.file
+    if scope == "book" then
+        dw.book_path = book_path
+        dw.book_name = basename(book_path)
+        dw.last_known_page = position
+    else
+        dw.last_known_pages = {}
+        if book_path and position then dw.last_known_pages[book_path] = position end
+    end
+
+    self:_assignPeriodicGoal(scope, period, dw)
+    self:_persistDailyWeeklyToDoc()
+    self:_persistSettings()
+    self:_ensureFooterEnabled()
+    self:update_status_bars()
+    return true
 end
 
 function ReadingGoal:_showSetDailyWeeklyDialog(scope, period, touchmenu_instance)
@@ -1165,10 +1766,14 @@ function ReadingGoal:_showSetDailyWeeklyDialog(scope, period, touchmenu_instance
         and _("Pages per week (e.g. 210)")
         or _("Pages per day (e.g. 30)")
 
+    local current = self:_getPeriodicGoal(scope, period)
+    local use_stable = current and current.page_mode == "stable" or false
     local dlg
     dlg = InputDialog:new{
         title = title,
-        input = "",
+        description = _("Daily and weekly goals can run at the same time.") .. " "
+            .. _("Choose stable pages when you want reflow/font changes to keep the count consistent."),
+        input = current and tostring(current.target_pages or "") or "",
         input_hint = hint,
         input_type = "number",
         buttons = { { { text = _("Cancel") }, { text = _("Set") } } },
@@ -1179,74 +1784,129 @@ function ReadingGoal:_showSetDailyWeeklyDialog(scope, period, touchmenu_instance
         local target = tonumber(dlg:getInputText())
         UIManager:close(dlg)
         if not target or target <= 0 then return end
-
-        if scope == "book" then
-            local curr = self:_getPages()
-            local key = period == "weekly" and self:_getWeekStartDate() or self:_today()
-            local new_dw = {
-                mode = period,
-                target_pages = target,
-                start_date = self:_today(),
-                deficit = 0,
-                last_known_page = curr or 0,
-                log = { [key] = { pages_read = 0 } },
-            }
-            if period == "weekly" then
-                self.book_weekly = new_dw
-            else
-                self.book_daily = new_dw
-            end
-            self:_persistDailyWeeklyToDoc()
-        else
-            local curr = self:_getPages()
-            local book_path = self.ui.document and self.ui.document.file
-            local key = period == "weekly" and self:_getWeekStartDate() or self:_today()
-            local new_gdw = {
-                mode = period,
-                target_pages = target,
-                deficit = 0,
-                log = { [key] = { pages_read = 0 } },
-                last_known_pages = {},
-            }
-            if book_path and curr then
-                new_gdw.last_known_pages[book_path] = curr
-            end
-            if period == "weekly" then
-                self.settings.global_weekly = new_gdw
-            else
-                self.settings.global_daily = new_gdw
-            end
-        end
-
-        self:_ensureFooterEnabled()
-        self:update_status_bars()
+        local page_mode = use_stable and "stable" or "normal"
+        if not self:_setPeriodicGoal(scope, period, target, page_mode) then return end
         local period_label = period == "weekly" and _("week") or _("day")
+        local unit = page_mode == "stable" and _("stable pages") or _("pages")
         UIManager:show(InfoMessage:new{
-            text = T(_("Goal set: %1 pages per %2"), target, period_label),
+            text = T(_("Goal set: %1 %2 per %3"), target, unit, period_label),
             timeout = 5,
         })
         if touchmenu_instance then touchmenu_instance:updateItems() end
     end
 
+    if self:_hasStablePages() then
+        dlg:addWidget(CheckButton:new{
+            text = _("Use stable page numbers"),
+            checked = use_stable,
+            parent = dlg,
+            callback = function() use_stable = not use_stable end,
+        })
+    end
+
+    UIManager:show(dlg)
+end
+
+function ReadingGoal:_showYearlyChallengeDialog(touchmenu_instance)
+    local challenge = self:_normalizeYearlyChallenge()
+    local dlg
+    dlg = InputDialog:new{
+        title = _("Set yearly books goal"),
+        description = _("Enter how many book-equivalents you want to read by the end of this year.") .. " "
+            .. _("The remaining total becomes a fresh daily percentage target, combining every book read that day."),
+        input = challenge and tostring(challenge.target_books or "") or "",
+        input_hint = _("Books to read by year end (e.g. 23)"),
+        input_type = "number",
+        buttons = { { { text = _("Cancel") }, { text = _("Set") } } },
+    }
+    dlg.buttons[1][1].callback = function() UIManager:close(dlg) end
+    dlg.buttons[1][2].callback = function()
+        local target = tonumber(dlg:getInputText())
+        UIManager:close(dlg)
+        if not target or target <= 0 then return end
+        self:_setYearlyChallenge(target)
+        local day = self:_ensureYearlyDay()
+        UIManager:show(InfoMessage:new{
+            text = T(_("Yearly goal set: %1 books · today's target: %2%"),
+                math.floor(target + 0.5), round(day and day.target_points or 0, 1)),
+            timeout = 6,
+        })
+        if touchmenu_instance then touchmenu_instance:updateItems() end
+    end
     UIManager:show(dlg)
 end
 
 function ReadingGoal:_appendProgressLines(lines, dw, header)
     if not dw or not dw.target_pages or dw.target_pages <= 0 then return end
     local read = self:_getDailyWeeklyRead(dw)
-    local deficit = dw.deficit or 0
-    local effective = dw.target_pages + deficit
+    local period = self:_ensurePeriodicPeriod(dw)
+    local deficit = period and (period.carry_in or 0) or 0
+    local effective = self:_effectivePeriodicTarget(dw)
     local remaining = math.max(0, effective - read)
     local period_label = dw.mode == "weekly" and _("Weekly") or _("Daily")
+    local unit = dw.page_mode == "stable" and _("stable pages") or _("pages")
 
     table.insert(lines, header)
-    table.insert(lines, T(_("%1 goal: %2 pages"), period_label, dw.target_pages))
-    table.insert(lines, T(_("Read: %1/%2 pages"), read, dw.target_pages))
+    table.insert(lines, T(_("%1 goal: %2 %3"), period_label, dw.target_pages, unit))
+    table.insert(lines, T(_("Read: %1/%2 %3"), read, effective, unit))
     if deficit > 0 then
-        table.insert(lines, T(_("Deficit: +%1 pages"), deficit))
-        table.insert(lines, T(_("Effective target: %1 pages (%2 remaining)"), effective, remaining))
+        table.insert(lines, T(_("Carry-over: +%1 %2"), deficit, unit))
+        table.insert(lines, T(_("Effective target: %1 %2 (%3 remaining)"), effective, unit, remaining))
     else
-        table.insert(lines, T(_("Remaining: %1 pages"), remaining))
+        table.insert(lines, T(_("Remaining: %1 %2"), remaining, unit))
+    end
+    table.insert(lines, "")
+end
+
+function ReadingGoal:_appendYearlyProgress(lines)
+    local challenge = self:_normalizeYearlyChallenge()
+    if not challenge then return end
+    local day = self:_ensureYearlyDay()
+    table.insert(lines, _("── Yearly books goal ──"))
+    table.insert(lines, T(_("Year: %1 · target: %2 books"), challenge.year, challenge.target_books))
+    table.insert(lines, T(_("Book-equivalent progress: %1/%2"),
+        round((challenge.total_points or 0) / 100, 2), challenge.target_books))
+    table.insert(lines, T(_("Books completed while tracking: %1"), challenge.books_finished or 0))
+    if day then
+        table.insert(lines, T(_("Today: %1/%2%"),
+            round(day.points or 0, 1), round(day.target_points or 0, 1)))
+    end
+    table.insert(lines, "")
+end
+
+function ReadingGoal:_historyLine(entry)
+    local status_names = {
+        reached = _("reached"), missed = _("missed"), stopped = _("stopped"),
+        replaced = _("replaced"), expired = _("expired"),
+    }
+    local status = status_names[entry.status] or tostring(entry.status or "")
+    if entry.kind == "periodic" then
+        local scope = entry.scope == "global" and _("all books") or _("this book")
+        local period = entry.mode == "weekly" and _("weekly") or _("daily")
+        local unit = entry.page_mode == "stable" and _("stable pages") or _("pages")
+        return T(_("%1 · %2 %3 · %4/%5 %6 · %7"),
+            entry.date or "", scope, period, entry.read or 0,
+            entry.effective_target or entry.target or 0, unit, status)
+    elseif entry.kind == "yearly-day" then
+        return T(_("%1 · yearly pace · %2/%3% · %4"),
+            entry.date or "", entry.read or 0, entry.target or 0, status)
+    elseif entry.kind == "yearly" then
+        return T(_("%1 · yearly goal · %2/%3 books · %4"),
+            entry.date or "", entry.read or 0, entry.target_books or 0, status)
+    elseif entry.kind == "position" then
+        return T(_("%1 · %2 · %3 · %4"),
+            entry.date or "", entry.book or _("book"), entry.target or "", status)
+    end
+end
+
+function ReadingGoal:_appendHistory(lines)
+    local history = self:_historyEntries()
+    if #history == 0 then return end
+    table.insert(lines, _("── Recent goal history ──"))
+    local first = math.max(1, #history - 39)
+    for index = #history, first, -1 do
+        local line = self:_historyLine(history[index])
+        if line then table.insert(lines, line) end
     end
     table.insert(lines, "")
 end
@@ -1254,34 +1914,36 @@ end
 function ReadingGoal:_showDailyWeeklyProgress()
     local lines = {}
 
+    self:_rollAllPeriods()
+    self:_ensureYearlyDay()
+
     self:_appendProgressLines(lines, self.book_daily, _("── This book (daily) ──"))
     self:_appendProgressLines(lines, self.book_weekly, _("── This book (weekly) ──"))
     self:_appendProgressLines(lines, self.settings.global_daily, _("── All books (daily) ──"))
     self:_appendProgressLines(lines, self.settings.global_weekly, _("── All books (weekly) ──"))
+    self:_appendYearlyProgress(lines)
+    self:_appendHistory(lines)
 
     if #lines == 0 then
-        table.insert(lines, _("No daily/weekly goal is active."))
+        table.insert(lines, _("No goal or goal history yet."))
     end
 
-    UIManager:show(InfoMessage:new{
+    UIManager:show(TextViewer:new{
+        title = _("Reading goal progress"),
         text = table.concat(lines, "\n"),
     })
 end
 
 function ReadingGoal:_stopDailyWeekly(touchmenu_instance)
-    if self.book_daily then
-        self.book_daily = nil
+    for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do
+        self:_archivePeriodicPeriod(dw, self:_periodKey(dw), "stopped")
     end
-    if self.book_weekly then
-        self.book_weekly = nil
-    end
+    self.book_daily = nil
+    self.book_weekly = nil
+    self.settings.global_daily = nil
+    self.settings.global_weekly = nil
     self:_persistDailyWeeklyToDoc()
-    if self.settings.global_daily then
-        self.settings.global_daily = nil
-    end
-    if self.settings.global_weekly then
-        self.settings.global_weekly = nil
-    end
+    self:_persistSettings()
     self:update_status_bars()
     UIManager:show(InfoMessage:new{ text = _("Daily/weekly goals stopped") })
     if touchmenu_instance then touchmenu_instance:updateItems() end

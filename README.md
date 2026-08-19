@@ -1,66 +1,100 @@
-# reading goal plugin for koreader
+# reading goals for koreader
 
-a plugin that lets you set reading goals on your e-reader. works with percentage, page numbers, and stable page numbers. you can also set daily or weekly targets.
+set reading goals by percentage, normal page, or stable page. run daily and weekly goals together, combine progress across books, review past results, and turn a yearly books target into a daily reading pace.
 
-## how to install
+## installation
 
-1. download the `ReadingGoal.koplugin` folder
-2. put it inside your koreader's `plugins/` directory
+1. download `ReadingGoal.koplugin.zip` from this repository.
+2. extract the `ReadingGoal.koplugin` folder into koreader's `plugins` directory:
    - kobo: `.adds/koreader/plugins/`
    - kindle: `koreader/plugins/`
    - android: `koreader/plugins/`
-3. restart koreader
-4. open a book, go to tools menu, you'll see "reading goal" there
+3. restart koreader.
+4. open a book and choose **tools → reading goal**.
 
-that's it. no other files need to be changed.
+no koreader system file needs to be edited.
 
-## what it does
+## position goals
 
-### setting goals
+set a target at a specific point in the current book:
 
-you can set goals in two ways:
+- percentage
+- normal page
+- stable page
 
-**go to a specific point:**
-- set a percentage goal ("i want to reach 75%")
-- set a page goal ("i want to reach page 200")
-- set a stable page goal ("i want to reach stable page 150") - only works if you have stable page numbers enabled for the book
+or set a target relative to the current position:
 
-**read a certain amount from where you are now:**
 - read x% more
-- read x more pages
+- read x more normal pages
 - read x more stable pages
 
-### reminders
+stable-page options appear only when the current document has koreader stable page numbers available.
 
-when you set a goal, there's a checkbox to enable progress reminders. if you turn it on, you can choose how often you want to be reminded. for example, setting it to 25% means you'll get notified at 25%, 50%, and 75% of your way through the goal.
+## progress reminders
 
-the percentage is based on your goal progress, not the whole book. so if your goal is to read from page 100 to page 200, 50% reminder fires at page 150.
+enable reminders while setting a position goal, then choose the interval. a 25% interval reports 25%, 50%, and 75% of the distance between the position where the goal was created and its target.
 
-### daily and weekly goals
+## daily and weekly goals
 
-you can set page targets per day or per week:
+daily and weekly goals occupy separate slots. creating one no longer overwrites the other, so you can run 10 pages per day and 70 pages per week at the same time.
 
-- **this book only** - track how many pages you read in the current book each day/week
-- **all books** - track total pages across every book you open
+each period can track either:
 
-if you don't hit your daily target, the missed pages carry over to the next day. so if your goal is 30 pages/day and you only read 20, tomorrow you'll need to read 40.
+- **this book** — progress in the current document
+- **all books** — combined progress from every document opened in koreader
 
-you can check your progress anytime from the "view progress" option.
+all four combinations can run together. each one can use normal pages or stable pages. stable-page counting is useful for reflowable books because changing the font, margins, or screen layout does not change the target.
 
-### status bar
+the plugin reads the page number delivered by koreader's page-turn event, then reconciles stable-page data on the next ui cycle. this prevents the counter from staying at `0/70` because of stale document state. reading backward never subtracts progress, and moving forward over already-counted pages does not count them twice.
 
-the plugin can show your progress in the status bar and/or the alt status bar. toggle these from the checkboxes that appear when you set a goal.
+if a target is missed, only the shortfall carries into the next period. once that effective target is met, the following period returns to the normal target.
 
-- position goals show stuff like `⚑ 15% left` or `⚑ 42 pg left`
-- daily/weekly goals show `⚑ 22/30 today` or `⚑ 150/210 wk`
+## yearly books goal
+
+set the number of book-equivalents you want to read by december 31. the plugin converts the remaining total into a daily percentage target:
+
+`remaining book-equivalent percentage ÷ days left in the year`
+
+the day's target is fixed for that day and recalculated the next day from actual progress and remaining time. positive percentage progress from multiple books is combined. reading 8% of one book and 7% of another contributes 15% to the same daily target. stable-page progress is used when available; otherwise normal document progress is used.
+
+previously counted pages are not counted again after reading backward or reopening a book. a separate completed-books count is shown for reference.
+
+## progress history
+
+choose **recurring goals → view progress and history** to see:
+
+- every active daily and weekly target
+- carried shortfall and the effective target
+- current yearly pace
+- recent reached, missed, stopped, and replaced goals
+
+up to 120 history records are retained, with the most recent 40 shown in the viewer.
+
+## status bars
+
+goals can appear in the status bar, the alternate status bar, or both. multiple active goals are shown together instead of hiding one another.
+
+examples:
+
+- `⚑ 15% left`
+- `⚑ 6/10pg book/day | 38/70pg book/wk`
+- `⚑ 8.0/15.0% yr`
+
+`pg` means normal pages and `sp` means stable pages.
+
+## data and upgrades
+
+- existing percentage, page, stable-page, daily, and weekly goals migrate automatically.
+- per-book goals stay in that document's koreader settings.
+- all-books goals, yearly progress, and history are stored in koreader's global settings.
+- replacing or stopping a goal archives its current result before clearing it.
 
 ## compatibility
 
-- works on koreader v2025.10 and later
-- works on all devices (kobo, kindle, android, pocketbook, etc.)
-- stable page numbers require the feature to be enabled in koreader's settings for epub documents
-- if you had an older version of this plugin, your existing goal data will carry over automatically
+- koreader v2025.10 and later
+- kobo, kindle, android, pocketbook, and other koreader-supported devices
+- stable-page tracking requires koreader stable page numbers for the current document
 
 ## license
 
-agpl-3.0 (same as koreader)
+agpl-3.0, matching koreader.
