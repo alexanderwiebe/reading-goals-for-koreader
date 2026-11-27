@@ -82,12 +82,46 @@ examples:
 
 `pg` means normal pages and `sp` means stable pages.
 
+## progress tracking source
+
+choose **recurring goals → progress tracking source**:
+
+- **page-turn events** (default): progress comes from page turns on this device, exactly as before.
+- **koreader reading statistics**: progress comes from koreader's statistics database (`statistics.sqlite3`).
+
+with reading statistics as the source, reading on every device whose statistics you synchronize (tools → reading statistics → sync now, over webdav or dropbox) counts toward the same daily and weekly goals. reading 20 pages on a kindle and 29 pages on a phone shows `49/45pg` on both devices once both have synchronized.
+
+how it counts:
+
+- a page counts once per day, however many times it was read that day. the same page read on another day counts again.
+- each device's pages count in the layout they were read in, so totals match across devices with different screens and fonts.
+- this-book goals match the book by its file fingerprint (the same partial md5 koreader's statistics use), not by file name or path, so the same book under different paths on two devices is one book.
+- pages this device has read but koreader has not saved to the database yet are included right away.
+- page turns never add to a statistics-based goal, so the two sources are never counted twice.
+- the database is only read, never written.
+
+settings that appear with this source:
+
+- **refresh interval**: how often the database is read again (30, 60, or 120 seconds). progress also refreshes when a book opens, when the device wakes, and when you open the reading goal menu.
+- **day starts at statistics timeline start**: uses the time set in reading statistics → settings → daily timeline starts at (for example 04:00, so late-night reading counts for the previous evening). uncheck to use midnight.
+- **refresh now** and **statistics status**: read the database immediately and show whether it was found, compatible, and matched to the current book.
+
+notes:
+
+- stable-page goals keep using page turns, because the statistics database records normal page numbers only.
+- the yearly books goal keeps using page turns.
+- progress from another device appears only after that device has synchronized and this device has synchronized after it. if the database cannot be read, the last known value stays on screen and the status bar shows `?` next to it, for example `25?/45pg all/day`.
+- switching sources keeps every goal, target, and history entry. the current period is recalculated from the new source; nothing is added twice.
+
+design notes are in [docs/statistics-progress-tracking.md](docs/statistics-progress-tracking.md).
+
 ## data and upgrades
 
 - existing percentage, page, stable-page, daily, and weekly goals migrate automatically.
 - per-book goals stay in that document's koreader settings.
 - all-books goals, yearly progress, and history are stored in koreader's global settings.
 - replacing or stopping a goal archives its current result before clearing it.
+- the progress tracking source is stored in global settings and defaults to page turns, so existing installations behave exactly as before.
 
 ## compatibility
 

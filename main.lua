@@ -10,8 +10,23 @@ local TextViewer = require("ui/widget/textviewer")
 local _ = require("gettext")
 local T = require("ffi/util").template
 
+-- Plugin-local modules must be required while KOReader is loading the plugin,
+-- because the plugin directory is only on package.path at that moment.
+local PageTurnProvider = require("readinggoal/pageturnprovider")
+local PeriodClock = require("readinggoal/periodclock")
+local StatisticsProvider = require("readinggoal/statisticsprovider")
+
 local HISTORY_LIMIT = 120
 local MAX_PERIOD_ROLLOVER = 400
+local SETTINGS_SCHEMA_VERSION = 5
+
+local PROGRESS_SOURCE_PAGE_TURN = "page_turn"
+local PROGRESS_SOURCE_STATISTICS = "statistics"
+local DEFAULT_STATISTICS_REFRESH = 60
+local STATISTICS_REFRESH_CHOICES = { 30, 60, 120 }
+-- How many past periods are re-read from the database when they are archived
+-- after a gap (for example a device that was not opened for a few days).
+local STATISTICS_BACKFILL_PERIODS = 35
 
 local function basename(path)
     return type(path) == "string" and (path:match("([^/\\]+)$") or path) or ""
@@ -70,8 +85,10 @@ function ReadingGoal:init()
     self.settings = G_reader_settings:readSetting("reading_goal_settings", {})
     if type(self.settings) ~= "table" then self.settings = {} end
     if type(self.settings.history) ~= "table" then self.settings.history = {} end
-    self.settings.schema_version = 4
+    self:_migrateProgressSourceSettings()
+    self.settings.schema_version = SETTINGS_SCHEMA_VERSION
     self:_persistSettings()
+    self:_initializeProgressProvider()
 
     self:_repositionInMenu()
 
@@ -97,6 +114,7 @@ function ReadingGoal:init()
 end
 
 function ReadingGoal:onReaderReady()
+    if self.statistics_provider then self.statistics_provider:onDocumentChanged() end
     self:_loadGoalFromDoc()
     self:_normalizeAllGoals()
     self:_rollAllPeriods()
@@ -108,7 +126,359 @@ function ReadingGoal:onReaderReady()
     UIManager:nextTick(function()
         if self.ui and self.ui.document then self:_reanchorTracking() end
     end)
+    self:_scheduleStatisticsRefresh()
     return false
+end
+
+-- Progress providers ---------------------------------------------------------
+--
+-- The goal engine below owns goal configuration, periods, carry-over,
+-- completion, notifications, and history. A provider only reports how many
+-- pages were read in a period. Exactly one provider is authoritative for each
+-- goal, so the two sources can never be added together.
+
+function ReadingGoal:_migrateProgressSourceSettings()
+    local source = self.settings.progress_source
+    if source ~= PROGRESS_SOURCE_PAGE_TURN and source ~= PROGRESS_SOURCE_STATISTICS then
+        self.settings.progress_source = PROGRESS_SOURCE_PAGE_TURN
+    end
+    local interval = tonumber(self.settings.statistics_refresh_interval)
+    if not interval or interval < 5 then
+        self.settings.statistics_refresh_interval = DEFAULT_STATISTICS_REFRESH
+    end
+    if self.settings.statistics_day_boundary ~= "midnight" then
+        self.settings.statistics_day_boundary = "statistics"
+    end
+end
+
+function ReadingGoal:_initializeProgressProvider()
+    if not self._statistics_refresh_action then
+        self._statistics_refresh_action = function() self:_onStatisticsRefreshTimer() end
+    end
+    self.page_turn_provider = self.page_turn_provider or PageTurnProvider:new(self)
+    if not self.statistics_provider then
+        local options = {}
+        for key, value in pairs(self.statistics_options or {}) do options[key] = value end
+        options.statistics_settings = options.statistics_settings or function()
+            return self:_koreaderStatisticsSettings()
+        end
+        self.statistics_provider = StatisticsProvider:new(self, options)
+    end
+    if self:_progressSource() == PROGRESS_SOURCE_STATISTICS then
+        self.progress_provider = self.statistics_provider
+    else
+        self.progress_provider = self.page_turn_provider
+    end
+end
+
+function ReadingGoal:_progressSource()
+    if self.settings and self.settings.progress_source == PROGRESS_SOURCE_STATISTICS then
+        return PROGRESS_SOURCE_STATISTICS
+    end
+    return PROGRESS_SOURCE_PAGE_TURN
+end
+
+--- Source actually used by one goal. Stable-page goals stay on page-turn
+-- tracking: the statistics database records normal page numbers only, so it
+-- cannot be mapped reliably to stable page labels.
+function ReadingGoal:_goalSource(dw)
+    if dw and dw.page_mode ~= "stable" and self:_progressSource() == PROGRESS_SOURCE_STATISTICS then
+        return PROGRESS_SOURCE_STATISTICS
+    end
+    return PROGRESS_SOURCE_PAGE_TURN
+end
+
+function ReadingGoal:_providerFor(dw)
+    if self:_goalSource(dw) == PROGRESS_SOURCE_STATISTICS and self.statistics_provider then
+        return self.statistics_provider
+    end
+    return self.page_turn_provider
+end
+
+function ReadingGoal:_koreaderStatisticsSettings()
+    local stats = self.ui and self.ui.statistics
+    if stats and type(stats.settings) == "table" then return stats.settings end
+    if G_reader_settings and G_reader_settings.readSetting then
+        local value = G_reader_settings:readSetting("statistics")
+        if type(value) == "table" then return value end
+    end
+    return nil
+end
+
+function ReadingGoal:_statisticsRefreshInterval()
+    return math.max(5, tonumber(self.settings.statistics_refresh_interval) or DEFAULT_STATISTICS_REFRESH)
+end
+
+--- Seconds after midnight at which a statistics day starts. Follows the
+-- Statistics plugin's "Daily timeline starts at" setting unless the user
+-- chose plain midnight.
+function ReadingGoal:_statisticsDayOffset()
+    if self.settings.statistics_day_boundary == "midnight" then return 0 end
+    local stats = self:_koreaderStatisticsSettings()
+    if type(stats) ~= "table" then return 0 end
+    return PeriodClock.offsetSeconds(stats.calendar_day_start_hour, stats.calendar_day_start_minute)
+end
+
+--- Explicit [start_ts, end_ts) timestamps of a goal period.
+function ReadingGoal:_periodWindow(dw, key)
+    local offset = self:_goalSource(dw) == PROGRESS_SOURCE_STATISTICS and self:_statisticsDayOffset() or 0
+    return PeriodClock.window(key or self:_periodKey(dw), dw and dw.mode or "daily", offset)
+end
+
+--- Replace a period's observed pages with the provider's value.
+-- Only statistics-sourced goals change here; page-turn goals already hold
+-- their own counter. A failed query keeps the last valid value.
+-- @return true when the stored page count changed
+function ReadingGoal:_applyObservedProgress(dw, period, key)
+    if not dw or not period or self:_goalSource(dw) ~= PROGRESS_SOURCE_STATISTICS then return false end
+    local provider = self.statistics_provider
+    if not provider then return false end
+    local window = self:_periodWindow(dw, key)
+    local ok, progress = pcall(provider.getProgress, provider, dw, period, window)
+    if not ok then
+        local logger_ok, logger = pcall(require, "logger")
+        if logger_ok and logger and logger.warn then logger.warn("ReadingGoal statistics:", progress) end
+        return false
+    end
+    if type(progress) ~= "table" or not progress.ok then return false end
+    local pages = math.max(0, math.floor(tonumber(progress.pages_read) or 0))
+    local changed = tonumber(period.pages_read) ~= pages
+    period.pages_read = pages
+    period.time_read = tonumber(progress.time_read) or period.time_read
+    period.source = PROGRESS_SOURCE_STATISTICS
+    period.observed_at = progress.observed_at
+    return changed
+end
+
+--- Normalized progress view of a goal, independent of the provider.
+function ReadingGoal:_goalProgressState(dw)
+    local observed = self:_getDailyWeeklyRead(dw)
+    local period = self:_ensurePeriodicPeriod(dw)
+    local effective = self:_effectivePeriodicTarget(dw)
+    local status = self:_providerFor(dw):getStatus()
+    return {
+        observed_pages = observed,
+        target_pages = tonumber(dw.target_pages) or 0,
+        carry_in = period and math.max(0, tonumber(period.carry_in) or 0) or 0,
+        effective_target = effective,
+        completed = observed >= effective,
+        source = self:_goalSource(dw),
+        stale = status.ok == false,
+        time_read = period and tonumber(period.time_read) or nil,
+    }
+end
+
+function ReadingGoal:_hasStatisticsGoals()
+    for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do
+        if self:_goalSource(dw) == PROGRESS_SOURCE_STATISTICS then return true end
+    end
+    return false
+end
+
+--- Periodic refresh: another device's statistics can arrive through sync
+-- without any local page turn.
+function ReadingGoal:_scheduleStatisticsRefresh()
+    if not self._statistics_refresh_action then return end
+    UIManager:unschedule(self._statistics_refresh_action)
+    if not (self.ui and self.ui.document) or not self:_hasStatisticsGoals() then return end
+    UIManager:scheduleIn(self:_statisticsRefreshInterval(), self._statistics_refresh_action)
+end
+
+function ReadingGoal:_onStatisticsRefreshTimer()
+    self:_refreshStatisticsProgress(true)
+    self:_scheduleStatisticsRefresh()
+end
+
+--- Re-read the database and re-evaluate goals.
+-- @param force boolean drop cached results first
+-- @param min_age number|nil only drop cached results at least this old
+function ReadingGoal:_refreshStatisticsProgress(force, min_age)
+    if not self:_hasStatisticsGoals() then return end
+    if force and self.statistics_provider then self.statistics_provider:invalidate(min_age) end
+    self:_rollAllPeriods()
+    self:_checkDailyWeeklyReached()
+    self:_refreshStatusBars()
+end
+
+function ReadingGoal:_setProgressSource(source)
+    source = source == PROGRESS_SOURCE_STATISTICS and PROGRESS_SOURCE_STATISTICS or PROGRESS_SOURCE_PAGE_TURN
+    if source == self:_progressSource() then return false end
+    -- Close the page-turn counters at the current position first, so pages
+    -- turned up to now are never counted again by either source.
+    if source == PROGRESS_SOURCE_STATISTICS then self:_trackPages() end
+    self.settings.progress_source = source
+    self:_initializeProgressProvider()
+    if source == PROGRESS_SOURCE_STATISTICS then
+        self.statistics_provider:reset()
+        -- The current period is recalculated from statistics. Its page-turn
+        -- count is replaced, not added to.
+        for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do
+            local period = self:_ensurePeriodicPeriod(dw)
+            self:_applyObservedProgress(dw, period, self:_periodKey(dw))
+        end
+    else
+        -- Resume page-turn tracking from the current position. Pages already
+        -- reflected in the period total are not counted again.
+        for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do
+            self:_ensurePeriodicPeriod(dw)
+        end
+        self:_ensureTrackingBaseline()
+    end
+    self:_persistDailyWeeklyToDoc()
+    self:_persistSettings()
+    self:_scheduleStatisticsRefresh()
+    self:_checkDailyWeeklyReached()
+    self:update_status_bars()
+    return true
+end
+
+function ReadingGoal:onCloseDocument()
+    if self._statistics_refresh_action then UIManager:unschedule(self._statistics_refresh_action) end
+    if self.statistics_provider then self.statistics_provider:onDocumentChanged() end
+end
+
+function ReadingGoal:onResume()
+    -- The device may have slept while another device synchronized.
+    if self:_hasStatisticsGoals() then
+        UIManager:nextTick(function()
+            if self.ui and self.ui.document then self:_refreshStatisticsProgress(true) end
+        end)
+    end
+end
+
+function ReadingGoal:onSyncBookStats()
+    -- Best effort: KOReader may deliver this event to the Statistics plugin
+    -- first, and the merge itself runs asynchronously. Refresh shortly after.
+    if self:_hasStatisticsGoals() then
+        UIManager:scheduleIn(15, function()
+            if self.ui and self.ui.document then self:_refreshStatisticsProgress(true) end
+        end)
+    end
+    return false
+end
+
+function ReadingGoal:_statisticsStatusText()
+    local provider = self.statistics_provider
+    if not provider then return _("Statistics provider unavailable.") end
+    local status = provider:getStatus()
+    local code = status.code
+    local lines = {}
+    if code == "ok" then
+        local when = status.updated_at and os.date("%H:%M", status.updated_at) or "?"
+        lines[#lines + 1] = T(_("Statistics database read at %1."), when)
+    elseif code == "missing" then
+        lines[#lines + 1] = _("Statistics database not found. Turn on Reading statistics and read a few pages to create it.")
+    elseif code == "disabled" then
+        lines[#lines + 1] = _("Reading statistics are turned off. Turn them on in Tools → Reading statistics to use this source.")
+    elseif code == "incompatible" then
+        lines[#lines + 1] = T(_("Statistics database is not compatible (missing: %1)."), status.detail or "?")
+    elseif code == "locked" then
+        lines[#lines + 1] = _("Statistics database is busy. Retrying shortly.")
+    elseif code == "unknown" then
+        lines[#lines + 1] = _("Statistics database not read yet.")
+    else
+        lines[#lines + 1] = _("Could not read the statistics database. Showing the last known progress.")
+    end
+    if code ~= "ok" and status.updated_at then
+        lines[#lines + 1] = T(_("Last successful read: %1."), os.date("%H:%M", status.updated_at))
+    end
+    if status.book == "not_found" then
+        lines[#lines + 1] = _("This book has no reading statistics yet, so this-book goals show 0.")
+    end
+    return table.concat(lines, "\n")
+end
+
+function ReadingGoal:_progressSourceMenu()
+    local function intervalItem(seconds)
+        return {
+            text = T(_("Every %1 seconds"), seconds),
+            radio = true,
+            checked_func = function() return self:_statisticsRefreshInterval() == seconds end,
+            callback = function()
+                self.settings.statistics_refresh_interval = seconds
+                self:_persistSettings()
+                self:_scheduleStatisticsRefresh()
+            end,
+        }
+    end
+    local intervals = {}
+    for _, seconds in ipairs(STATISTICS_REFRESH_CHOICES) do intervals[#intervals + 1] = intervalItem(seconds) end
+
+    return {
+        {
+            text = _("Page-turn events (this device)"),
+            radio = true,
+            checked_func = function() return self:_progressSource() == PROGRESS_SOURCE_PAGE_TURN end,
+            callback = function(tmi)
+                if self:_setProgressSource(PROGRESS_SOURCE_PAGE_TURN) then
+                    UIManager:show(InfoMessage:new{
+                        text = _("Progress now comes from page turns on this device. Your goals and targets are unchanged."),
+                        timeout = 6,
+                    })
+                end
+                if tmi then tmi:updateItems() end
+            end,
+        },
+        {
+            text = _("KOReader reading statistics"),
+            radio = true,
+            checked_func = function() return self:_progressSource() == PROGRESS_SOURCE_STATISTICS end,
+            callback = function(tmi)
+                if self:_setProgressSource(PROGRESS_SOURCE_STATISTICS) then
+                    local text = _("Reading progress will be calculated from KOReader's statistics database. If you synchronize reading statistics between devices, reading activity from those devices will contribute to the same daily and weekly goals.")
+                        .. "\n\n" .. _("Your goals and targets are unchanged. Stable-page goals keep using page turns.")
+                    local status = self.statistics_provider:getStatus()
+                    if status.code ~= "ok" then text = text .. "\n\n" .. self:_statisticsStatusText() end
+                    UIManager:show(InfoMessage:new{ text = text })
+                end
+                if tmi then tmi:updateItems() end
+            end,
+            separator = true,
+        },
+        {
+            text_func = function()
+                return T(_("Refresh interval: %1 s"), self:_statisticsRefreshInterval())
+            end,
+            enabled_func = function() return self:_progressSource() == PROGRESS_SOURCE_STATISTICS end,
+            sub_item_table = intervals,
+        },
+        {
+            text_func = function()
+                local offset = self:_statisticsDayOffset()
+                local start = string.format("%02d:%02d", math.floor(offset / 3600), math.floor((offset % 3600) / 60))
+                return T(_("Day starts at statistics timeline start (%1)"), start)
+            end,
+            checked_func = function() return self.settings.statistics_day_boundary ~= "midnight" end,
+            enabled_func = function() return self:_progressSource() == PROGRESS_SOURCE_STATISTICS end,
+            help_text = _("When checked, a reading day starts at the time set in Reading statistics → Settings → Daily timeline starts at. When unchecked, days start at midnight."),
+            callback = function()
+                self.settings.statistics_day_boundary =
+                    self.settings.statistics_day_boundary == "midnight" and "statistics" or "midnight"
+                self:_persistSettings()
+                self:_refreshStatisticsProgress(true)
+            end,
+        },
+        {
+            text = _("Refresh now"),
+            keep_menu_open = true,
+            enabled_func = function() return self:_progressSource() == PROGRESS_SOURCE_STATISTICS end,
+            callback = function(tmi)
+                if self.statistics_provider then self.statistics_provider:reset() end
+                self:_refreshStatisticsProgress(true)
+                UIManager:show(InfoMessage:new{ text = self:_statisticsStatusText(), timeout = 5 })
+                if tmi then tmi:updateItems() end
+            end,
+        },
+        {
+            text = _("Statistics status"),
+            keep_menu_open = true,
+            enabled_func = function() return self:_progressSource() == PROGRESS_SOURCE_STATISTICS end,
+            callback = function()
+                self:_refreshStatisticsProgress(false)
+                UIManager:show(InfoMessage:new{ text = self:_statisticsStatusText() })
+            end,
+        },
+    }
 end
 
 function ReadingGoal:_persistSettings()
@@ -201,10 +571,16 @@ function ReadingGoal:_statusBarText()
         if dw.scope == "book" then suffix = "book/" .. suffix end
         if dw.scope == "global" then suffix = "all/" .. suffix end
         local unit = dw.page_mode == "stable" and "sp" or "pg"
+        -- "?" marks statistics progress that could not be refreshed, so a
+        -- stale value is never shown as if it were current.
+        local mark = ""
+        if self:_goalSource(dw) == PROGRESS_SOURCE_STATISTICS and not self:_providerFor(dw):getStatus().ok then
+            mark = "?"
+        end
         if read >= effective then
-            table.insert(parts, string.format("✓ %d/%d%s %s", read, effective, unit, suffix))
+            table.insert(parts, string.format("✓ %d%s/%d%s %s", read, mark, effective, unit, suffix))
         else
-            table.insert(parts, string.format("%d/%d%s %s", read, effective, unit, suffix))
+            table.insert(parts, string.format("%d%s/%d%s %s", read, mark, effective, unit, suffix))
         end
     end
     local yearly = self:_yearlyStatusText()
@@ -646,6 +1022,13 @@ function ReadingGoal:_resetGoalState()
 end
 
 function ReadingGoal:_periodKey(dw)
+    if dw and self:_goalSource(dw) == PROGRESS_SOURCE_STATISTICS then
+        -- Same day definition as the statistics queries, including a
+        -- configured non-midnight day start.
+        local day = PeriodClock.dayKey(self:_now(), self:_statisticsDayOffset())
+        if dw.mode == "weekly" then return PeriodClock.weekKey(day) end
+        return day
+    end
     return dw and dw.mode == "weekly" and self:_getWeekStartDate() or self:_today()
 end
 
@@ -743,6 +1126,7 @@ function ReadingGoal:_archivePeriodicPeriod(dw, key, status_override)
         target = tonumber(dw.target_pages) or 0,
         effective_target = effective,
         read = read,
+        source = period.source or PROGRESS_SOURCE_PAGE_TURN,
         book = dw.book_name or basename(dw.book_path),
     })
     dw.archived_periods[archive_key] = true
@@ -772,8 +1156,17 @@ function ReadingGoal:_ensurePeriodicPeriod(dw)
     local carry = math.max(0, tonumber(dw.deficit) or 0)
     if latest_key then
         local steps = self:_periodStepCount(latest_key, current_key, dw.mode)
+        local function finalizeFromStatistics(key, period)
+            -- In statistics mode, re-read a closing period from the database
+            -- so pages synchronized from other devices are counted before
+            -- the period is archived and its shortfall carried over.
+            if self:_goalSource(dw) ~= PROGRESS_SOURCE_STATISTICS then return end
+            if self:_periodStepCount(key, current_key, dw.mode) > STATISTICS_BACKFILL_PERIODS then return end
+            self:_applyObservedProgress(dw, period, key)
+        end
         if steps > MAX_PERIOD_ROLLOVER then
             local previous = dw.log[latest_key]
+            finalizeFromStatistics(latest_key, previous)
             previous.pages_read = math.max(0, tonumber(previous.pages_read) or 0)
             previous.effective_target = math.max(1,
                 tonumber(previous.effective_target) or ((tonumber(dw.target_pages) or 0) + carry))
@@ -789,6 +1182,7 @@ function ReadingGoal:_ensurePeriodicPeriod(dw)
                     effective_target = (tonumber(dw.target_pages) or 0) + carry,
                 }
                 dw.log[key] = previous
+                finalizeFromStatistics(key, previous)
                 previous.pages_read = math.max(0, tonumber(previous.pages_read) or 0)
                 previous.carry_in = math.max(0, tonumber(previous.carry_in) or carry)
                 previous.effective_target = math.max(1,
@@ -835,6 +1229,9 @@ end
 function ReadingGoal:_getDailyWeeklyRead(dw)
     if not dw then return 0 end
     local period, changed = self:_ensurePeriodicPeriod(dw)
+    if period and self:_applyObservedProgress(dw, period, self:_periodKey(dw)) then
+        changed = true
+    end
     if changed then
         self:_persistDailyWeeklyToDoc()
         self:_persistSettings()
@@ -878,6 +1275,28 @@ function ReadingGoal:_reanchorTracking()
     self:_persistSettings()
 end
 
+--- Make sure every recurring goal has a baseline at or beyond the current
+-- position, without moving an existing baseline backward.
+function ReadingGoal:_ensureTrackingBaseline()
+    local curr, _total, _label, stable_idx = self:_getPages()
+    local book_path = self.ui and self.ui.document and self.ui.document.file
+    for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do
+        local position = self:_trackingPosition(dw, curr, stable_idx)
+        if position then
+            if dw.scope == "global" then
+                if book_path then
+                    dw.last_known_pages = dw.last_known_pages or {}
+                    local last = tonumber(dw.last_known_pages[book_path])
+                    if not last or position > last then dw.last_known_pages[book_path] = position end
+                end
+            else
+                local last = tonumber(dw.last_known_page)
+                if not last or position > last then dw.last_known_page = position end
+            end
+        end
+    end
+end
+
 function ReadingGoal:_initGlobalTrackingForBook()
     self:_reanchorTracking()
 end
@@ -899,37 +1318,23 @@ function ReadingGoal:_trackPages(observed_page)
     if has_global_goal or has_yearly_goal then self:_persistSettings() end
 end
 
+-- Page positions are always handed to the goal's provider. The page-turn
+-- provider counts forward movement; the statistics provider only remembers
+-- the position as a baseline and never adds pages.
 function ReadingGoal:_trackBookGoal(dw, curr, stable_idx)
     if not dw then return end
     local position = self:_trackingPosition(dw, curr, stable_idx)
     if not position then return end
     local period = self:_ensurePeriodicPeriod(dw)
-    local last = tonumber(dw.last_known_page)
-    if not last then
-        dw.last_known_page = position
-        return
-    end
-    if position > last then
-        period.pages_read = math.max(0, tonumber(period.pages_read) or 0) + (position - last)
-        dw.last_known_page = position
-    end
+    self:_providerFor(dw):onPosition(dw, period, position, nil)
 end
 
 function ReadingGoal:_trackGlobalGoal(dw, curr, stable_idx, book_path)
     if not dw or not book_path then return end
     local position = self:_trackingPosition(dw, curr, stable_idx)
     if not position then return end
-    dw.last_known_pages = dw.last_known_pages or {}
     local period = self:_ensurePeriodicPeriod(dw)
-    local last = tonumber(dw.last_known_pages[book_path])
-    if not last then
-        dw.last_known_pages[book_path] = position
-        return
-    end
-    if position > last then
-        period.pages_read = math.max(0, tonumber(period.pages_read) or 0) + (position - last)
-        dw.last_known_pages[book_path] = position
-    end
+    self:_providerFor(dw):onPosition(dw, period, position, book_path)
 end
 
 function ReadingGoal:_checkDailyWeeklyReached()
@@ -1335,6 +1740,8 @@ function ReadingGoal:addToMainMenu(menu_items)
             },
             {
                 text_func = function()
+                    -- Opening the menu refreshes statistics results older than a few seconds.
+                    self:_refreshStatisticsProgress(true, 5)
                     local all = self:_getAllActiveDailyWeekly()
                     if #all > 0 then
                         local parts = {}
@@ -1400,6 +1807,16 @@ function ReadingGoal:addToMainMenu(menu_items)
                         end,
                         keep_menu_open = true,
                         callback = function(tmi) self:_showSetDailyWeeklyDialog("global", "weekly", tmi) end,
+                        separator = true,
+                    },
+                    {
+                        text_func = function()
+                            if self:_progressSource() == PROGRESS_SOURCE_STATISTICS then
+                                return _("Progress tracking source: reading statistics")
+                            end
+                            return _("Progress tracking source: page turns")
+                        end,
+                        sub_item_table_func = function() return self:_progressSourceMenu() end,
                         separator = true,
                     },
                     {
@@ -1713,7 +2130,6 @@ function ReadingGoal:_setPeriodicGoal(scope, period, target, page_mode)
     local curr, _total, _label, stable_idx = self:_getPages()
     local position = curr
     if page_mode == "stable" then position = stable_idx end
-    local key = period == "weekly" and self:_getWeekStartDate() or self:_today()
     local dw = {
         goal_id = self:_nextGoalId(scope .. "-" .. period),
         scope = scope,
@@ -1722,14 +2138,13 @@ function ReadingGoal:_setPeriodicGoal(scope, period, target, page_mode)
         target_pages = target,
         start_date = self:_today(),
         deficit = 0,
-        log = {
-            [key] = {
-                pages_read = 0,
-                carry_in = 0,
-                effective_target = target,
-            },
-        },
+        log = {},
         archived_periods = {},
+    }
+    dw.log[self:_periodKey(dw)] = {
+        pages_read = 0,
+        carry_in = 0,
+        effective_target = target,
     }
 
     local book_path = self.ui and self.ui.document and self.ui.document.file
@@ -1746,6 +2161,7 @@ function ReadingGoal:_setPeriodicGoal(scope, period, target, page_mode)
     self:_persistDailyWeeklyToDoc()
     self:_persistSettings()
     self:_ensureFooterEnabled()
+    self:_scheduleStatisticsRefresh()
     self:update_status_bars()
     return true
 end
@@ -1849,6 +2265,16 @@ function ReadingGoal:_appendProgressLines(lines, dw, header)
     table.insert(lines, header)
     table.insert(lines, T(_("%1 goal: %2 %3"), period_label, dw.target_pages, unit))
     table.insert(lines, T(_("Read: %1/%2 %3"), read, effective, unit))
+    if self:_goalSource(dw) == PROGRESS_SOURCE_STATISTICS then
+        local seconds = period and tonumber(period.time_read)
+        if seconds and seconds > 0 then
+            table.insert(lines, T(_("Source: reading statistics · %1 min read"), math.floor(seconds / 60 + 0.5)))
+        else
+            table.insert(lines, _("Source: reading statistics"))
+        end
+    elseif self:_progressSource() == PROGRESS_SOURCE_STATISTICS then
+        table.insert(lines, _("Source: page turns (stable pages are not in reading statistics)"))
+    end
     if deficit > 0 then
         table.insert(lines, T(_("Carry-over: +%1 %2"), deficit, unit))
         table.insert(lines, T(_("Effective target: %1 %2 (%3 remaining)"), effective, unit, remaining))
@@ -1884,9 +2310,11 @@ function ReadingGoal:_historyLine(entry)
         local scope = entry.scope == "global" and _("all books") or _("this book")
         local period = entry.mode == "weekly" and _("weekly") or _("daily")
         local unit = entry.page_mode == "stable" and _("stable pages") or _("pages")
-        return T(_("%1 · %2 %3 · %4/%5 %6 · %7"),
+        local line = T(_("%1 · %2 %3 · %4/%5 %6 · %7"),
             entry.date or "", scope, period, entry.read or 0,
             entry.effective_target or entry.target or 0, unit, status)
+        if entry.source == PROGRESS_SOURCE_STATISTICS then line = line .. " · " .. _("stats") end
+        return line
     elseif entry.kind == "yearly-day" then
         return T(_("%1 · yearly pace · %2/%3% · %4"),
             entry.date or "", entry.read or 0, entry.target or 0, status)
@@ -1914,8 +2342,20 @@ end
 function ReadingGoal:_showDailyWeeklyProgress()
     local lines = {}
 
+    if self:_hasStatisticsGoals() and self.statistics_provider then
+        self.statistics_provider:invalidate(5)
+    end
     self:_rollAllPeriods()
     self:_ensureYearlyDay()
+
+    if self:_hasStatisticsGoals() then
+        -- Read goals first so the status reflects this refresh.
+        for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do self:_getDailyWeeklyRead(dw) end
+        table.insert(lines, _("── Reading statistics ──"))
+        table.insert(lines, self:_statisticsStatusText())
+        table.insert(lines, _("Pages from other devices appear after their statistics are synchronized."))
+        table.insert(lines, "")
+    end
 
     self:_appendProgressLines(lines, self.book_daily, _("── This book (daily) ──"))
     self:_appendProgressLines(lines, self.book_weekly, _("── This book (weekly) ──"))

@@ -1,4 +1,5 @@
 local root = arg[1] or "."
+package.path = root .. "/?.lua;" .. package.path
 
 local function stub(name, value)
     package.preload[name] = function() return value end
