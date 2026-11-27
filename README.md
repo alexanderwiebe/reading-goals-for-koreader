@@ -82,6 +82,25 @@ examples:
 
 `pg` means normal pages and `sp` means stable pages.
 
+## daily % goal (this book)
+
+choose **recurring goals → set daily % goal (this book)** and either:
+
+- type a percentage to read each day, for example `5`, or
+- tap **finish by date…** and pick a date. the plugin works out the daily percentage from what is left of the book and the days left, counting today and the finish date. for example, at 50% with a finish date 7 days away (today included), the target is 7.1% a day.
+
+how it works:
+
+- progress is the share of the book newly read today. everything before your position when you set the goal counts as already read.
+- re-reading or flipping back adds nothing. jumping to the endnotes adds only the pages you actually read there.
+- with a finish date, the daily target is fixed for the day and recalculated each morning from what is left. a missed day spreads over the remaining days instead of piling onto tomorrow.
+- with a fixed percentage, a missed day's shortfall carries over to the next day, like the page goals.
+- percentages are fractions of the book, so they match across devices with different screens and fonts. with **koreader reading statistics** as the progress source, reading on every synced device counts toward the goal.
+- the goal finishes when 98% of the book is covered or koreader marks the book finished. if the finish date passes first, the goal ends and the result goes into history.
+- the goal is stored with the book on each device, so set it on each device you read on.
+
+status bar example: `⚑ 3.4/7.1% book/day`
+
 ## progress tracking source
 
 choose **recurring goals → progress tracking source**:

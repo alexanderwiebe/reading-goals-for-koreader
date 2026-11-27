@@ -13,6 +13,7 @@ local T = require("ffi/util").template
 -- Plugin-local modules must be required while KOReader is loading the plugin,
 -- because the plugin directory is only on package.path at that moment.
 local PageTurnProvider = require("readinggoal/pageturnprovider")
+local BookCoverage = require("readinggoal/bookcoverage")
 local PeriodClock = require("readinggoal/periodclock")
 local StatisticsProvider = require("readinggoal/statisticsprovider")
 
@@ -27,6 +28,10 @@ local STATISTICS_REFRESH_CHOICES = { 30, 60, 120 }
 -- How many past periods are re-read from the database when they are archived
 -- after a gap (for example a device that was not opened for a few days).
 local STATISTICS_BACKFILL_PERIODS = 35
+-- A daily % goal counts the book as finished once this much of it is covered
+-- (or KOReader marks it complete), so skipped front or back matter does not
+-- keep the goal open forever.
+local BOOK_FINISHED_COVERAGE = 0.98
 
 local function basename(path)
     return type(path) == "string" and (path:match("([^/\\]+)$") or path) or ""
@@ -272,6 +277,9 @@ function ReadingGoal:_hasStatisticsGoals()
     for _, dw in ipairs(self:_getAllActiveDailyWeekly()) do
         if self:_goalSource(dw) == PROGRESS_SOURCE_STATISTICS then return true end
     end
+    if self:_percentGoalActive() and self:_goalSource(self.book_percent) == PROGRESS_SOURCE_STATISTICS then
+        return true
+    end
     return false
 end
 
@@ -306,6 +314,7 @@ function ReadingGoal:_setProgressSource(source)
     -- Close the page-turn counters at the current position first, so pages
     -- turned up to now are never counted again by either source.
     if source == PROGRESS_SOURCE_STATISTICS then self:_trackPages() end
+    if source == PROGRESS_SOURCE_PAGE_TURN then self:_keepPercentCoverageForPageTurns() end
     self.settings.progress_source = source
     self:_initializeProgressProvider()
     if source == PROGRESS_SOURCE_STATISTICS then
@@ -583,6 +592,8 @@ function ReadingGoal:_statusBarText()
             table.insert(parts, string.format("%d%s/%d%s %s", read, mark, effective, unit, suffix))
         end
     end
+    local percent = self:_percentStatusText()
+    if percent then table.insert(parts, percent) end
     local yearly = self:_yearlyStatusText()
     if yearly then table.insert(parts, yearly) end
     if #parts > 0 then
@@ -945,7 +956,7 @@ function ReadingGoal:_persistGoalToDoc()
         existing.reminder_enabled = nil
         existing.reminder_interval = nil
         existing.reminders_fired = nil
-        if not existing.book_daily and not existing.book_weekly then
+        if not existing.book_daily and not existing.book_weekly and not existing.book_percent then
             if self.ui.doc_settings.delSetting then
                 self.ui.doc_settings:delSetting("reading_goal")
             else
@@ -964,6 +975,7 @@ function ReadingGoal:_loadGoalFromDoc()
         self:_resetGoalState()
         self.book_daily = nil
         self.book_weekly = nil
+        self.book_percent = nil
         return
     end
 
@@ -990,6 +1002,7 @@ function ReadingGoal:_loadGoalFromDoc()
     self.reminders_fired = data.reminders_fired or {}
 
     self.book_daily = data.book_daily
+    self.book_percent = data.book_percent
     self.book_weekly = data.book_weekly
     if data.daily_weekly then
         if data.daily_weekly.mode == "weekly" and not self.book_weekly then
@@ -1097,7 +1110,7 @@ function ReadingGoal:_dailyWeeklyActive()
 end
 
 function ReadingGoal:_hasAnyGoal()
-    return self:goalActive() or self:_dailyWeeklyActive() or self:_yearlyActive()
+    return self:goalActive() or self:_dailyWeeklyActive() or self:_yearlyActive() or self:_percentGoalActive()
 end
 
 function ReadingGoal:_periodStepCount(from_key, to_key, mode)
@@ -1220,6 +1233,10 @@ function ReadingGoal:_rollAllPeriods()
         local _, rolled = self:_ensurePeriodicPeriod(dw)
         changed = changed or rolled
     end
+    if self:_percentGoalActive() then
+        local _, rolled = self:_ensurePercentPeriod(self.book_percent)
+        changed = changed or rolled
+    end
     if changed then
         self:_persistDailyWeeklyToDoc()
         self:_persistSettings()
@@ -1305,6 +1322,8 @@ function ReadingGoal:_trackPages(observed_page)
     local has_book_goal = self.book_daily ~= nil or self.book_weekly ~= nil
     local has_global_goal = self.settings.global_daily ~= nil or self.settings.global_weekly ~= nil
     local has_yearly_goal = self:_yearlyActive()
+    local has_percent_goal = self:_percentGoalActive()
+    if has_percent_goal then has_book_goal = true end
     if not has_book_goal and not has_global_goal and not has_yearly_goal then return end
     local curr, total, _label, stable_idx, stable_count = self:_getPages(observed_page)
     if not curr then return end
@@ -1314,6 +1333,7 @@ function ReadingGoal:_trackPages(observed_page)
     self:_trackGlobalGoal(self.settings.global_daily, curr, stable_idx, book_path)
     self:_trackGlobalGoal(self.settings.global_weekly, curr, stable_idx, book_path)
     self:_trackYearlyChallenge(curr, total, stable_idx, stable_count, book_path)
+    if has_percent_goal then self:_trackPercentGoal(curr, total) end
     if has_book_goal then self:_persistDailyWeeklyToDoc() end
     if has_global_goal or has_yearly_goal then self:_persistSettings() end
 end
@@ -1360,6 +1380,7 @@ function ReadingGoal:_checkDailyWeeklyReached()
         self:_persistDailyWeeklyToDoc()
         self:_persistSettings()
     end
+    self:_checkPercentGoal()
 end
 
 function ReadingGoal:_computeDeficit(dw)
@@ -1380,9 +1401,498 @@ function ReadingGoal:_persistDailyWeeklyToDoc()
     if not (self.ui and self.ui.doc_settings) then return end
     local existing = self.ui.doc_settings:readSetting("reading_goal") or {}
     existing.book_daily = self.book_daily
+    existing.book_percent = self.book_percent
     existing.book_weekly = self.book_weekly
     existing.daily_weekly = nil
     self.ui.doc_settings:saveSetting("reading_goal", existing)
+end
+
+-- Daily percentage goal (this book) ----------------------------------------
+--
+-- Progress is the share of the book newly read today: the slices of the book
+-- read today that were not already covered when the day started. Coverage
+-- starts at the reading position when the goal is set (everything before it
+-- counts as read) and grows each day. Because slices are fractions of the
+-- book, the same reading gives the same percentage on every device.
+--
+-- Two paces:
+--   fixed     X% per day; a missed day's shortfall carries over, like the
+--             daily and weekly page goals.
+--   deadline  finish by a date. Each day's target is the remaining share
+--             divided by the days left, counting today and the finish date.
+--             It is fixed for the day and recalculated the next morning.
+
+function ReadingGoal:_percentGoalActive()
+    local goal = self.book_percent
+    return type(goal) == "table" and goal.active ~= false
+end
+
+function ReadingGoal:_currentFraction()
+    local curr, total = self:_getPages()
+    if curr and total and total > 0 then return math.max(0, math.min(1, curr / total)) end
+    return nil
+end
+
+function ReadingGoal:_bookMarkedComplete()
+    local doc_settings = self.ui and self.ui.doc_settings
+    if not doc_settings then return false end
+    local summary = doc_settings:readSetting("summary")
+    return type(summary) == "table" and summary.status == "complete"
+end
+
+local function prettyDate(key)
+    local time = parseDateKey(key)
+    if not time then return tostring(key) end
+    return os.date("%a %b %d", time)
+end
+
+--- Coverage for one day of a percentage goal, from the goal's provider.
+function ReadingGoal:_percentResult(goal, period, key)
+    local provider = self:_providerFor(goal)
+    local window = self:_periodWindow(goal, key)
+    if window then window.since_ts = goal.created_at end
+    local ok, coverage = pcall(provider.getBookCoverage, provider, goal, period, window)
+    if not ok then
+        local logger_ok, logger = pcall(require, "logger")
+        if logger_ok and logger and logger.warn then logger.warn("ReadingGoal percent:", coverage) end
+        return nil
+    end
+    if type(coverage) ~= "table" or not coverage.ok then return nil end
+    local prior = BookCoverage.union(goal.covered, coverage.prior)
+    local added, before, after = BookCoverage.added(prior, coverage.today)
+    return {
+        percent_read = added * 100,
+        before = before,
+        after = after,
+        today = coverage.today,
+        prior = prior,
+        observed_at = coverage.observed_at,
+    }
+end
+
+--- @return changed boolean, result table|nil
+function ReadingGoal:_applyPercentResult(goal, period, key)
+    if not period or period.closed then return false end
+    local result = self:_percentResult(goal, period, key)
+    if not result then return false end
+    local read = round(result.percent_read, 2)
+    local changed = tonumber(period.percent_read) ~= read
+    period.percent_read = read
+    period.covered_after = result.after
+    period.observed = result.today
+    period.source = self:_goalSource(goal)
+    period.observed_at = result.observed_at
+    return changed, result
+end
+
+function ReadingGoal:_newPercentPeriod(goal, key, carry)
+    carry = math.max(0, tonumber(carry) or 0)
+    local period = { percent_read = 0, carry_in = carry, intervals = {} }
+    goal.log[key] = period
+    local result = self:_percentResult(goal, period, key)
+    local before = result and result.before or BookCoverage.measure(goal.covered)
+    local remaining = math.max(0, 1 - before)
+    local target
+    if goal.pace == "deadline" then
+        target = BookCoverage.dailyTarget(remaining, BookCoverage.daysInclusive(key, goal.deadline))
+        period.carry_in = 0
+    else
+        target = (tonumber(goal.percent_per_day) or 0) + carry
+    end
+    period.covered_before = before
+    period.target_percent = goal.pace == "deadline" and target or tonumber(goal.percent_per_day)
+    -- Never ask for more than is left of the book.
+    period.effective_target = math.max(0.1, math.min(target, remaining * 100))
+    if result then
+        period.percent_read = round(result.percent_read, 2)
+        period.covered_after = result.after
+        period.observed = result.today
+        period.source = self:_goalSource(goal)
+        period.observed_at = result.observed_at
+    end
+    return period
+end
+
+--- Close a day: refresh it, fold its reading into the goal's coverage, and
+-- archive it. @return shortfall in percent
+function ReadingGoal:_closePercentPeriod(goal, key, status_override)
+    local period = goal.log and goal.log[key]
+    if not period or period.closed then return 0 end
+    self:_applyPercentResult(goal, period, key)
+    goal.covered = BookCoverage.union(goal.covered, period.observed or period.intervals)
+    local read = tonumber(period.percent_read) or 0
+    local effective = tonumber(period.effective_target) or 0
+    goal.archived_periods = goal.archived_periods or {}
+    local archive_key = key .. (status_override and (":" .. status_override) or "")
+    if not goal.archived_periods[archive_key] then
+        self:_recordHistory({
+            id = "percent:" .. tostring(goal.goal_id) .. ":" .. archive_key,
+            kind = "percent",
+            status = status_override or (round(read, 1) >= round(effective, 1) and "reached" or "missed"),
+            date = key,
+            read = round(read, 1),
+            target = round(effective, 1),
+            source = period.source or PROGRESS_SOURCE_PAGE_TURN,
+            book = goal.book_name,
+        })
+        goal.archived_periods[archive_key] = true
+    end
+    period.closed = true
+    period.observed = nil
+    period.intervals = nil
+    return math.max(0, effective - read)
+end
+
+function ReadingGoal:_finishPercentGoal(goal, status, key)
+    self:_recordHistory({
+        id = "percent-goal:" .. tostring(goal.goal_id) .. ":" .. tostring(status),
+        kind = "percent-goal",
+        status = status,
+        date = key or self:_today(),
+        covered = round(BookCoverage.measure(goal.covered) * 100, 1),
+        deadline = goal.deadline,
+        book = goal.book_name,
+    })
+    goal.active = false
+    if self.book_percent == goal then self.book_percent = nil end
+    self:_persistDailyWeeklyToDoc()
+end
+
+function ReadingGoal:_prunePercentLog(goal)
+    local cutoff = os.date("%Y-%m-%d", self:_now() - 90 * 86400)
+    for key, period in pairs(goal.log or {}) do
+        if key < cutoff and period.closed then goal.log[key] = nil end
+    end
+end
+
+--- Current day of the goal, rolling over (and archiving) earlier days.
+-- @return period|nil, changed
+function ReadingGoal:_ensurePercentPeriod(goal)
+    if not goal or goal.active == false then return nil, false end
+    goal.log = goal.log or {}
+    local key = self:_periodKey(goal)
+    if goal.log[key] then return goal.log[key], false end
+
+    local latest
+    for log_key in pairs(goal.log) do
+        if parseDateKey(log_key) and log_key < key and (not latest or log_key > latest) then latest = log_key end
+    end
+    local carry = 0
+    if latest then
+        local shortfall = self:_closePercentPeriod(goal, latest)
+        carry = goal.pace == "fixed" and shortfall or 0
+        -- Days this device was not opened. With statistics as the source,
+        -- reading done on another device on those days is counted.
+        local gap_key = self:_advanceDateKey(latest, 1)
+        local steps = 0
+        while gap_key and gap_key < key do
+            if goal.pace == "deadline" and gap_key > goal.deadline then break end
+            steps = steps + 1
+            if steps > STATISTICS_BACKFILL_PERIODS then break end
+            self:_newPercentPeriod(goal, gap_key, carry)
+            local gap_shortfall = self:_closePercentPeriod(goal, gap_key)
+            carry = goal.pace == "fixed" and gap_shortfall or 0
+            gap_key = self:_advanceDateKey(gap_key, 1)
+        end
+    end
+
+    if goal.pace == "deadline" and goal.deadline and key > goal.deadline then
+        local covered = round(BookCoverage.measure(goal.covered) * 100, 1)
+        self:_finishPercentGoal(goal, "expired", goal.deadline)
+        UIManager:show(InfoMessage:new{
+            text = T(_("Your finish-by goal for this book ended on %1 with %2% read."), prettyDate(goal.deadline), covered),
+            timeout = 8,
+        })
+        return nil, true
+    end
+
+    local period = self:_newPercentPeriod(goal, key, carry)
+    self:_prunePercentLog(goal)
+    return period, true
+end
+
+function ReadingGoal:_trackPercentGoal(curr, total)
+    if not self:_percentGoalActive() then return end
+    local goal = self.book_percent
+    local period = self:_ensurePercentPeriod(goal)
+    if not period then return end
+    self:_providerFor(goal):onBookPosition(goal, period, curr, total)
+end
+
+--- Normalized view of today's percentage goal.
+function ReadingGoal:_percentGoalState()
+    if not self:_percentGoalActive() then return nil end
+    local goal = self.book_percent
+    local period, rolled = self:_ensurePercentPeriod(goal)
+    if not period then
+        if rolled then self:_persistDailyWeeklyToDoc() end
+        return nil
+    end
+    local key = self:_periodKey(goal)
+    local changed = self:_applyPercentResult(goal, period, key)
+    if changed or rolled then self:_persistDailyWeeklyToDoc() end
+    local stale = self:_goalSource(goal) == PROGRESS_SOURCE_STATISTICS
+        and not self:_providerFor(goal):getStatus().ok
+    return {
+        goal = goal,
+        period = period,
+        key = key,
+        read = tonumber(period.percent_read) or 0,
+        target = tonumber(period.effective_target) or 0,
+        covered = tonumber(period.covered_after) or BookCoverage.measure(goal.covered),
+        days_left = goal.pace == "deadline" and BookCoverage.daysInclusive(key, goal.deadline) or nil,
+        stale = stale,
+    }
+end
+
+function ReadingGoal:_percentStatusText()
+    local state = self:_percentGoalState()
+    if not state then return nil end
+    local read, target = round(state.read, 1), round(state.target, 1)
+    local mark = state.stale and "?" or ""
+    if read >= target then
+        return string.format("✓ %.1f%s/%.1f%% book/day", read, mark, target)
+    end
+    return string.format("%.1f%s/%.1f%% book/day", read, mark, target)
+end
+
+function ReadingGoal:_checkPercentGoal()
+    local state = self:_percentGoalState()
+    if not state then return end
+    local goal = state.goal
+    local marked_complete = self:_bookMarkedComplete() and goal.initial_status ~= "complete"
+    if state.covered >= BOOK_FINISHED_COVERAGE or marked_complete then
+        self:_closePercentPeriod(goal, state.key)
+        self:_finishPercentGoal(goal, "finished", state.key)
+        UIManager:show(InfoMessage:new{ text = _("Book finished. Daily % goal complete!"), timeout = 6 })
+        self:_scheduleStatisticsRefresh()
+        self:_refreshStatusBars()
+        return
+    end
+    if round(state.read, 1) >= round(state.target, 1) and goal.reached_shown ~= state.key then
+        goal.reached_shown = state.key
+        self:_persistDailyWeeklyToDoc()
+        UIManager:show(InfoMessage:new{
+            text = T(_("Daily % goal reached! (%1/%2%)"),
+                string.format("%.1f", state.read), string.format("%.1f", state.target)),
+            timeout = 5,
+        })
+    end
+end
+
+--- Create or replace this book's percentage goal.
+-- @param options { pace = "fixed", percent_per_day = n } or { pace = "deadline", deadline = "YYYY-MM-DD" }
+function ReadingGoal:_setPercentGoal(options)
+    options = options or {}
+    local pace = options.pace == "deadline" and "deadline" or "fixed"
+    local percent = tonumber(options.percent_per_day)
+    if pace == "fixed" and (not percent or percent <= 0 or percent > 100) then return false end
+    if pace == "deadline" and not parseDateKey(options.deadline) then return false end
+
+    local goal = {
+        goal_id = self:_nextGoalId("book-percent"),
+        kind = "percent",
+        scope = "book",
+        mode = "daily",
+        page_mode = "normal",
+        pace = pace,
+        percent_per_day = pace == "fixed" and percent or nil,
+        deadline = pace == "deadline" and options.deadline or nil,
+        start_date = self:_today(),
+        created_at = self:_now(),
+        initial_status = self:_bookMarkedComplete() and "complete" or nil,
+        covered = {},
+        log = {},
+        archived_periods = {},
+        active = true,
+    }
+    if pace == "deadline" and options.deadline < self:_periodKey(goal) then return false end
+
+    if self:_percentGoalActive() then
+        local previous = self.book_percent
+        local previous_key = self:_periodKey(previous)
+        if previous.log and previous.log[previous_key] then
+            self:_closePercentPeriod(previous, previous_key, "replaced")
+        end
+        self:_finishPercentGoal(previous, "replaced", previous_key)
+    end
+
+    local fraction = self:_currentFraction()
+    if fraction and fraction > 0 then goal.covered = BookCoverage.merge({ { 0, fraction } }) end
+    local book_path = self.ui and self.ui.document and self.ui.document.file
+    goal.book_path = book_path
+    goal.book_name = basename(book_path)
+
+    self.book_percent = goal
+    self:_ensurePercentPeriod(goal)
+    self:_persistDailyWeeklyToDoc()
+    self:_ensureFooterEnabled()
+    self:_scheduleStatisticsRefresh()
+    self:update_status_bars()
+    return true
+end
+
+function ReadingGoal:_stopPercentGoal(touchmenu_instance)
+    if self:_percentGoalActive() then
+        local goal = self.book_percent
+        local key = self:_periodKey(goal)
+        if goal.log and goal.log[key] then self:_closePercentPeriod(goal, key, "stopped") end
+        self:_finishPercentGoal(goal, "stopped", key)
+    end
+    self.book_percent = nil
+    self:_persistDailyWeeklyToDoc()
+    self:_scheduleStatisticsRefresh()
+    self:update_status_bars()
+    UIManager:show(InfoMessage:new{ text = _("Daily % goal stopped") })
+    if touchmenu_instance then touchmenu_instance:updateItems() end
+end
+
+--- Before leaving statistics mode, copy what statistics know about this goal
+-- (today, and earlier days on other devices) into the goal itself, so page-turn
+-- tracking continues from the same point.
+function ReadingGoal:_keepPercentCoverageForPageTurns()
+    if not self:_percentGoalActive() then return end
+    local goal = self.book_percent
+    local period = self:_ensurePercentPeriod(goal)
+    if not period then return end
+    local _changed, result = self:_applyPercentResult(goal, period, self:_periodKey(goal))
+    if result then
+        goal.covered = BookCoverage.union(goal.covered, result.prior)
+        period.intervals = BookCoverage.union(period.intervals, result.today)
+    end
+end
+
+function ReadingGoal:_showPercentGoalDialog(touchmenu_instance)
+    local goal = self:_percentGoalActive() and self.book_percent or nil
+    local fraction = self:_currentFraction()
+    local description = T(_("You are %1% through this book."), fraction and string.format("%.1f", fraction * 100) or "?")
+        .. " " .. _("Enter a percentage to read each day, or pick a date to finish by and the daily percentage is worked out for you.")
+    local dlg
+    dlg = InputDialog:new{
+        title = _("Daily % goal (this book)"),
+        description = description,
+        input = goal and goal.pace == "fixed" and tostring(goal.percent_per_day) or "",
+        input_hint = _("Percent per day (e.g. 5)"),
+        input_type = "number",
+        buttons = {
+            {
+                { text = _("Cancel"), id = "close", callback = function() UIManager:close(dlg) end },
+                {
+                    text = _("Finish by date…"),
+                    callback = function()
+                        UIManager:close(dlg)
+                        self:_showFinishByDatePicker(touchmenu_instance)
+                    end,
+                },
+                {
+                    text = _("Set"),
+                    is_enter_default = true,
+                    callback = function()
+                        local value = tonumber(dlg:getInputText())
+                        UIManager:close(dlg)
+                        if not value or value <= 0 or value > 100 then return end
+                        if self:_setPercentGoal({ pace = "fixed", percent_per_day = value }) then
+                            UIManager:show(InfoMessage:new{
+                                text = T(_("Goal set: %1% of this book per day"), value),
+                                timeout = 5,
+                            })
+                        end
+                        if touchmenu_instance then touchmenu_instance:updateItems() end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dlg)
+end
+
+function ReadingGoal:_todayPercentKey()
+    return self:_periodKey({ scope = "book", mode = "daily", page_mode = "normal" })
+end
+
+function ReadingGoal:_showFinishByDatePicker(touchmenu_instance)
+    local ok, DateTimeWidget = pcall(require, "ui/widget/datetimewidget")
+    if not ok or not DateTimeWidget then
+        UIManager:show(InfoMessage:new{ text = _("Date picker is not available in this KOReader version.") })
+        return
+    end
+    local today_key = self:_todayPercentKey()
+    local goal = self:_percentGoalActive() and self.book_percent or nil
+    local default_key = (goal and goal.deadline and goal.deadline >= today_key and goal.deadline)
+        or self:_advanceDateKey(today_key, 14) or today_key
+    local year, month, day = default_key:match("^(%d+)%-(%d+)%-(%d+)$")
+    UIManager:show(DateTimeWidget:new{
+        year = tonumber(year),
+        month = tonumber(month),
+        day = tonumber(day),
+        year_min = tonumber(today_key:sub(1, 4)),
+        ok_text = _("Set date"),
+        title_text = _("Finish this book by"),
+        info_text = _("The finish date counts as a reading day."),
+        callback = function(time)
+            local key = string.format("%04d-%02d-%02d", time.year, time.month, time.day)
+            self:_confirmFinishBy(key, touchmenu_instance)
+        end,
+    })
+end
+
+--- Preview of a finish-by goal: days left and the daily percentage.
+function ReadingGoal:_finishByPreview(key)
+    local today_key = self:_todayPercentKey()
+    if not parseDateKey(key) or key < today_key then return nil end
+    local fraction = self:_currentFraction() or 0
+    local days = BookCoverage.daysInclusive(today_key, key)
+    return {
+        days = days,
+        remaining = (1 - fraction) * 100,
+        daily = BookCoverage.dailyTarget(1 - fraction, days),
+    }
+end
+
+function ReadingGoal:_confirmFinishBy(key, touchmenu_instance)
+    local preview = self:_finishByPreview(key)
+    if not preview then
+        UIManager:show(InfoMessage:new{ text = _("Pick today or a later date.") })
+        return
+    end
+    local box
+    box = ConfirmBox:new{
+        text = T(_("Finish by %1\n%2 days, counting today and the finish date\n%3% of the book left\n\nThat is %4% per day. The daily target is recalculated each morning from what is left."),
+            prettyDate(key), preview.days, string.format("%.1f", preview.remaining), string.format("%.1f", preview.daily)),
+        ok_text = _("Set goal"),
+        ok_callback = function()
+            if self:_setPercentGoal({ pace = "deadline", deadline = key }) then
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Goal set: finish by %1 (%2% today)"), prettyDate(key), string.format("%.1f", preview.daily)),
+                    timeout = 5,
+                })
+            end
+            if touchmenu_instance then touchmenu_instance:updateItems() end
+        end,
+    }
+    UIManager:show(box)
+end
+
+function ReadingGoal:_appendPercentProgress(lines)
+    local state = self:_percentGoalState()
+    if not state then return end
+    local goal, period = state.goal, state.period
+    table.insert(lines, _("── This book (daily %) ──"))
+    if goal.pace == "deadline" then
+        table.insert(lines, T(_("Finish by %1 · %2 days left counting today"), prettyDate(goal.deadline), state.days_left or 0))
+        table.insert(lines, _("Today's target is recalculated each morning."))
+    else
+        table.insert(lines, T(_("Goal: %1% of the book per day"), goal.percent_per_day or 0))
+        local carry = tonumber(period.carry_in) or 0
+        if carry > 0 then table.insert(lines, T(_("Carry-over: +%1%"), string.format("%.1f", carry))) end
+    end
+    table.insert(lines, T(_("Read today: %1/%2%"), string.format("%.1f", state.read), string.format("%.1f", state.target)))
+    table.insert(lines, T(_("Book read: %1% · %2% left"),
+        string.format("%.1f", state.covered * 100), string.format("%.1f", math.max(0, 100 - state.covered * 100))))
+    if self:_goalSource(goal) == PROGRESS_SOURCE_STATISTICS then
+        table.insert(lines, _("Source: reading statistics"))
+    end
+    table.insert(lines, "")
 end
 
 function ReadingGoal:_normalizeYearlyChallenge()
@@ -1672,7 +2182,7 @@ function ReadingGoal:addToMainMenu(menu_items)
         sorting_hint = "tools",
         text = _("Reading goal"),
         checked_func = function()
-            return self:goalActive() or self:_dailyWeeklyActive() or self:_yearlyActive()
+            return self:goalActive() or self:_dailyWeeklyActive() or self:_yearlyActive() or self:_percentGoalActive()
         end,
         sub_item_table = {
             {
@@ -1782,6 +2292,20 @@ function ReadingGoal:addToMainMenu(menu_items)
                         end,
                         keep_menu_open = true,
                         callback = function(tmi) self:_showSetDailyWeeklyDialog("book", "weekly", tmi) end,
+                    },
+                    {
+                        text_func = function()
+                            if self:_percentGoalActive() then
+                                local state = self:_percentGoalState()
+                                if state then
+                                    return T(_("Set daily % goal (this book) (%1/%2%)"),
+                                        string.format("%.1f", state.read), string.format("%.1f", state.target))
+                                end
+                            end
+                            return _("Set daily % goal (this book)")
+                        end,
+                        keep_menu_open = true,
+                        callback = function(tmi) self:_showPercentGoalDialog(tmi) end,
                         separator = true,
                     },
                     {
@@ -1845,6 +2369,12 @@ function ReadingGoal:addToMainMenu(menu_items)
                         keep_menu_open = true,
                         enabled_func = function() return self:_yearlyActive() end,
                         callback = function(tmi) self:_stopYearlyChallenge(tmi) end,
+                    },
+                    {
+                        text = _("Stop daily % goal (this book)"),
+                        keep_menu_open = true,
+                        enabled_func = function() return self:_percentGoalActive() end,
+                        callback = function(tmi) self:_stopPercentGoal(tmi) end,
                     },
                     {
                         text = _("Stop daily/weekly goals"),
@@ -2303,7 +2833,7 @@ end
 function ReadingGoal:_historyLine(entry)
     local status_names = {
         reached = _("reached"), missed = _("missed"), stopped = _("stopped"),
-        replaced = _("replaced"), expired = _("expired"),
+        replaced = _("replaced"), expired = _("expired"), finished = _("finished"),
     }
     local status = status_names[entry.status] or tostring(entry.status or "")
     if entry.kind == "periodic" then
@@ -2315,6 +2845,14 @@ function ReadingGoal:_historyLine(entry)
             entry.effective_target or entry.target or 0, unit, status)
         if entry.source == PROGRESS_SOURCE_STATISTICS then line = line .. " · " .. _("stats") end
         return line
+    elseif entry.kind == "percent" then
+        local line = T(_("%1 · this book daily % · %2/%3% · %4"),
+            entry.date or "", entry.read or 0, entry.target or 0, status)
+        if entry.source == PROGRESS_SOURCE_STATISTICS then line = line .. " · " .. _("stats") end
+        return line
+    elseif entry.kind == "percent-goal" then
+        return T(_("%1 · %2 · daily % goal · %3% covered · %4"),
+            entry.date or "", entry.book or _("book"), entry.covered or 0, status)
     elseif entry.kind == "yearly-day" then
         return T(_("%1 · yearly pace · %2/%3% · %4"),
             entry.date or "", entry.read or 0, entry.target or 0, status)
@@ -2361,6 +2899,7 @@ function ReadingGoal:_showDailyWeeklyProgress()
     self:_appendProgressLines(lines, self.book_weekly, _("── This book (weekly) ──"))
     self:_appendProgressLines(lines, self.settings.global_daily, _("── All books (daily) ──"))
     self:_appendProgressLines(lines, self.settings.global_weekly, _("── All books (weekly) ──"))
+    self:_appendPercentProgress(lines)
     self:_appendYearlyProgress(lines)
     self:_appendHistory(lines)
 

@@ -10,6 +10,8 @@ The counter lives in the goal's period record (`period.pages_read`), so
 getProgress() simply reports it.
 ]]
 
+local BookCoverage = require("readinggoal/bookcoverage")
+
 local PageTurnProvider = {}
 PageTurnProvider.__index = PageTurnProvider
 
@@ -61,6 +63,26 @@ function PageTurnProvider:onPosition(goal, period, position, book_path)
         return true
     end
     return false
+end
+
+--- Book coverage for a daily percentage goal from pages turned onto on this
+-- device today. Earlier coverage is kept by the goal itself.
+function PageTurnProvider:getBookCoverage(_goal, period, _window)
+    return {
+        ok = true,
+        prior = {},
+        today = BookCoverage.merge(period and period.intervals or {}),
+        source = self.source,
+    }
+end
+
+--- Record the page the reader is on as read today.
+function PageTurnProvider:onBookPosition(_goal, period, page, total)
+    local interval = BookCoverage.pageInterval(page, total)
+    if not period or not interval then return false end
+    local before = BookCoverage.measure(period.intervals)
+    period.intervals = BookCoverage.add(period.intervals, interval[1], interval[2])
+    return BookCoverage.measure(period.intervals) > before
 end
 
 function PageTurnProvider:invalidate() end

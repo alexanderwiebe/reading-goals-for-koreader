@@ -18,6 +18,7 @@ The provider only reports observed pages. Targets, carry-over, completion,
 notifications, and history stay in the goal engine (main.lua).
 ]]
 
+local BookCoverage = require("readinggoal/bookcoverage")
 local StatsDB = require("readinggoal/statsdb")
 
 local StatisticsProvider = {}
@@ -281,27 +282,17 @@ local function failure(code, window)
     }
 end
 
---- Normalized progress for one goal period.
--- @param goal table periodic goal (scope "book" or "global")
--- @param _period table period record (unused: the database is the source of truth)
--- @param window table { start_ts, end_ts }
-function StatisticsProvider:getProgress(goal, _period, window)
-    if not window or not window.start_ts or not window.end_ts then return failure("error", window) end
-    if not self:isStatisticsEnabled() then
-        self:_setStatus("disabled")
-        return failure("disabled", window)
-    end
-    self:_detectFlush()
-
+--- Cached database read with refresh interval and retry backoff.
+-- @return entry or nil, stale flag
+function StatisticsProvider:_cached(cache_key, loader)
     local now = self:_now()
-    local cache_key = window.start_ts .. ":" .. window.end_ts
     local entry = self.cache[cache_key]
     local stale = false
     if not entry or now - entry.at >= self:_refreshInterval() then
         if now < self.retry_after then
             stale = true
         else
-            local fresh, code, message = self:_load(window)
+            local fresh, code, message = loader()
             if fresh then
                 self:_pruneCache(now)
                 self.cache[cache_key] = fresh
@@ -321,15 +312,37 @@ function StatisticsProvider:getProgress(goal, _period, window)
             end
         end
     end
+    return entry, stale
+end
+
+function StatisticsProvider:_precheck(window)
+    if not window or not window.start_ts or not window.end_ts then return "error" end
+    if not self:isStatisticsEnabled() then
+        self:_setStatus("disabled")
+        return "disabled"
+    end
+    self:_detectFlush()
+    return nil
+end
+
+--- Normalized progress for one goal period.
+-- @param goal table periodic goal (scope "book" or "global")
+-- @param _period table period record (unused: the database is the source of truth)
+-- @param window table { start_ts, end_ts }
+function StatisticsProvider:getProgress(goal, _period, window)
+    local problem = self:_precheck(window)
+    if problem then return failure(problem, window) end
+    local entry, stale = self:_cached(window.start_ts .. ":" .. window.end_ts, function()
+        return self:_load(window)
+    end)
     if not entry then return failure(self.status.code ~= "ok" and self.status.code or "error", window) end
 
+    local extra_pages, extra_seconds = self:_pendingPages(window, entry.ids, entry.book_set)
     local pages, seconds
     if goal and goal.scope == "book" then
-        local extra_pages, extra_seconds = self:_pendingPages(window, entry.ids, entry.book_set)
         pages = entry.book_pages + extra_pages
         seconds = entry.book_seconds + extra_seconds
     else
-        local extra_pages, extra_seconds = self:_pendingPages(window, entry.ids, entry.book_set)
         pages = entry.all_pages + extra_pages
         seconds = entry.all_seconds + extra_seconds
     end
@@ -346,6 +359,76 @@ function StatisticsProvider:getProgress(goal, _period, window)
         book_matched = #entry.ids > 0,
     }
 end
+
+--- Pages of the current book in memory (not yet flushed) inside the window.
+function StatisticsProvider:_pendingKeys(window, ids)
+    local keys = {}
+    local stats = self:_statsPlugin()
+    if not stats or type(stats.page_stat) ~= "table" or stats.is_doc_not_frozen == false then return keys end
+    local id = tonumber(stats.id_curr_book)
+    if not id or not idSet(ids)[id] then return keys end
+    local total = math.floor(tonumber(stats.data and stats.data.pages) or 0)
+    for page, tuples in pairs(stats.page_stat) do
+        local page_number = tonumber(page)
+        if page_number and type(tuples) == "table" then
+            for _, tuple in ipairs(tuples) do
+                local ts = type(tuple) == "table" and tonumber(tuple[1])
+                local duration = type(tuple) == "table" and tonumber(tuple[2]) or 0
+                if ts and duration > 0 and ts >= window.start_ts and ts < window.end_ts then
+                    keys[string.format("%d:%d", total, page_number)] = true
+                end
+            end
+        end
+    end
+    return keys
+end
+
+--- Book coverage for a daily percentage goal: which slices of the current
+-- book were read inside the window, and between `window.since_ts` (when the
+-- goal was set) and the window, on any synchronized device. Reading from
+-- before the goal existed is ignored, so re-reading a book starts fresh.
+-- @return { ok, prior = intervals, today = intervals, observed_at, stale }
+function StatisticsProvider:getBookCoverage(_goal, _period, window)
+    local problem = self:_precheck(window)
+    if problem then return failure(problem, window) end
+    local since_ts = math.min(tonumber(window.since_ts) or 0, window.start_ts)
+    local entry, stale = self:_cached("coverage:" .. since_ts .. ":" .. window.start_ts .. ":" .. window.end_ts, function()
+        local result, code, message = self.db:withConnection(function(conn)
+            if not self.schema_ok then
+                local ok, missing = StatsDB.validateSchema(conn)
+                if not ok then return { incompatible = missing } end
+                self.schema_ok = true
+            end
+            local ids = self:_resolveBookIds(conn)
+            local today_set = StatsDB.bookPages(conn, ids, window.start_ts, window.end_ts)
+            local prior_set = StatsDB.bookPagesBetween(conn, ids, since_ts, window.start_ts)
+            return {
+                at = self:_now(),
+                ids = ids,
+                today_set = today_set,
+                prior = BookCoverage.fromPageKeys(prior_set),
+            }
+        end)
+        if result and result.incompatible then return nil, "incompatible", result.incompatible end
+        return result, code, message
+    end)
+    if not entry then return failure(self.status.code ~= "ok" and self.status.code or "error", window) end
+    local keys = {}
+    for key in pairs(entry.today_set) do keys[key] = true end
+    for key in pairs(self:_pendingKeys(window, entry.ids)) do keys[key] = true end
+    return {
+        ok = true,
+        prior = entry.prior,
+        today = BookCoverage.fromPageKeys(keys),
+        observed_at = entry.at,
+        stale = stale or nil,
+        book_matched = #entry.ids > 0,
+        source = self.source,
+    }
+end
+
+--- Statistics mode never adds percentage progress from page turns.
+function StatisticsProvider:onBookPosition() return false end
 
 --- Page turns never add progress in statistics mode. The position is still
 -- remembered (highest position only), so switching back to page-turn

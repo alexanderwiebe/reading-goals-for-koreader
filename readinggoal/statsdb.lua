@@ -221,4 +221,27 @@ function StatsDB.bookPages(conn, ids, start_ts, end_ts)
     return set, count, seconds
 end
 
+--- Distinct pages read for the given book ids in [since_ts, before_ts).
+-- @return set keyed by "total_pages:page"
+function StatsDB.bookPagesBetween(conn, ids, since_ts, before_ts)
+    local set = {}
+    if type(ids) ~= "table" or #ids == 0 then return set end
+    local placeholders, binds = {}, {}
+    for index, id in ipairs(ids) do
+        placeholders[index] = "?"
+        binds[index] = id
+    end
+    binds[#binds + 1] = since_ts or 0
+    binds[#binds + 1] = before_ts
+    StatsDB.query(conn, string.format([[
+        SELECT DISTINCT total_pages, page
+        FROM page_stat_data
+        WHERE id_book IN (%s) AND start_time >= ? AND start_time < ? AND duration > 0
+          AND total_pages > 0 AND page >= 1 AND page <= total_pages;
+    ]], table.concat(placeholders, ", ")), binds, function(row)
+        set[string.format("%d:%d", tonumber(row[1]) or 0, tonumber(row[2]) or 0)] = true
+    end)
+    return set
+end
+
 return StatsDB

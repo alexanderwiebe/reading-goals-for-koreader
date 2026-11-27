@@ -109,6 +109,46 @@ The schema check prepares `SELECT` statements over exactly the columns used (`bo
 | Not synchronized yet | locally available data is shown |
 | Records with timestamps outside a period | never match that period's window |
 
+## Daily percentage goal (this book)
+
+Added for multi-device reading, where page counts differ between screens.
+
+### Decisions
+
+| Question | Decision |
+| --- | --- |
+| What counts as progress | The share of the book newly covered today (see below). |
+| Missed day, finish-by goal | Re-pace: today's target = remaining share ÷ days left. Fixed for the day, recalculated each morning. |
+| Missed day, fixed % goal | Carry the shortfall over, like the page goals. |
+| Day count for a finish date | Today and the finish date both count. Nov 27 to Dec 17 is 21 days. |
+| Where the goal is stored | Per book in the document settings (`reading_goal.book_percent`), like the other this-book goals. |
+
+### Coverage instead of a single "furthest point"
+
+The option chosen was "furthest point reached". A single furthest-point number has a failure case: one page read near the end (endnotes, a glossary, an accidental jump) moves the furthest point there, and nothing read before it would ever count again.
+
+The implementation keeps the same behaviour for normal reading but tracks coverage instead. Each page read is the slice `[(page - 1) / total_pages, page / total_pages)` of the book in the layout it was read in. Coverage is the union of those slices (`readinggoal/bookcoverage.lua`). Today's progress is how much today's slices add to what was covered when the day started.
+
+- Reading forward from your position: identical to furthest point.
+- Re-reading or flipping back: adds nothing.
+- Jumping to the endnotes: adds only the pages read there.
+- Different layouts on different devices: slices are fractions of the book, so the same reading gives the same percentage everywhere.
+
+Coverage starts as `[0, position)` when the goal is set: everything before your current position counts as read. With statistics as the source, only rows recorded after the goal was set are used for earlier days, so a re-read is not instantly "finished" by last month's statistics.
+
+### Sources
+
+- Page turns: each page turned onto is added to today's slices on this device.
+- Reading statistics: today's slices come from `page_stat_data` in the day's window (plus unflushed pages from memory), and earlier days since the goal was set come from the database too, so reading on other devices counts. Switching from statistics to page turns copies what statistics knew into the goal so page-turn tracking continues from the same point.
+
+### Ending
+
+- Finished: 98% of the book covered, or KOReader marks the book complete (unless it was already complete when the goal was set, which means a re-read).
+- Expired: the finish date passed first.
+- Stopped or replaced by the user.
+
+Each day goes into history as `percent` with read and target; the end of the goal goes in as `percent-goal` with the share covered.
+
 ## Settings
 
 Stored in `reading_goal_settings` (settings schema 5):

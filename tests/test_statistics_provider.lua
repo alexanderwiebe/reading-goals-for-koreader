@@ -712,6 +712,213 @@ local function testMigrationFromVersion4()
     equal("existing history intact", goal:_historyEntries()[1].id, "old")
 end
 
+
+-- Daily percentage goal ----------------------------------------------------------
+
+local BookCoverage = require("readinggoal/bookcoverage")
+
+local function near(name, actual, expected, tolerance)
+    assertions = assertions + 1
+    if type(actual) ~= "number" or math.abs(actual - expected) > (tolerance or 0.01) then
+        fail(string.format("%s: got %s, expected %.4f", name, tostring(actual), expected))
+    end
+end
+
+local function shownText(fragment)
+    for _, widget in ipairs(shown) do
+        if widget.text and tostring(widget.text):find(fragment, 1, true) then return widget.text end
+    end
+    return nil
+end
+
+local function historyBy(goal, kind)
+    local found = {}
+    for _, entry in ipairs(goal:_historyEntries()) do
+        if entry.kind == kind then found[#found + 1] = entry end
+    end
+    return found
+end
+
+local function testCoverageMath()
+    equal("Nov 27 to Dec 17 counts 21 days", BookCoverage.daysInclusive("2026-11-27", "2026-12-17"), 21)
+    equal("Nov 27 to Dec 3 counts 7 days", BookCoverage.daysInclusive("2026-11-27", "2026-12-03"), 7)
+    equal("deadline today is one day", BookCoverage.daysInclusive("2026-12-03", "2026-12-03"), 1)
+    equal("past deadline is zero days", BookCoverage.daysInclusive("2026-12-04", "2026-12-03"), 0)
+    near("example 1: whole book by Dec 17", BookCoverage.dailyTarget(1, 21), 100 / 21)
+    near("example 2: half the book by Dec 3", BookCoverage.dailyTarget(0.5, 7), 50 / 7)
+    local merged = BookCoverage.merge({ { 0.5, 0.6 }, { 0, 0.1 }, { 0.55, 0.7 }, { 0.1, 0.2 } })
+    equal("merge joins touching and overlapping", #merged, 2)
+    near("merged measure", BookCoverage.measure(merged), 0.4, 1e-9)
+    local added, before, after = BookCoverage.added({ { 0, 0.5 } }, { { 0.45, 0.55 }, { 0.98, 0.99 } })
+    near("re-read part adds nothing, jump adds only what was read", added, 0.06, 1e-9)
+    near("before", before, 0.5, 1e-9)
+    near("after", after, 0.56, 1e-9)
+    local layouts = BookCoverage.fromPageKeys({ ["300:151"] = true, ["410:206"] = true })
+    truthy("pages from two layouts become fractions", #layouts >= 1)
+end
+
+local function testFinishByPreviewExamples()
+    resetEnvironment()
+    local now = { value = at(2026, 11, 27, 10) }
+    local goal = makeInstance({ now = now, current = 1, total = 400 })
+    local first = goal:_finishByPreview("2026-12-17")
+    equal("example 1 days", first.days, 21)
+    near("example 1 remaining", first.remaining, 99.75)
+    near("example 1 daily", first.daily, 99.75 / 21)
+    local second, state = makeInstance({ now = now, current = 200, total = 400 })
+    local preview = second:_finishByPreview("2026-12-03")
+    equal("example 2 days", preview.days, 7)
+    near("example 2 daily", preview.daily, 50 / 7)
+    equal("past date rejected", second:_finishByPreview("2026-11-26"), nil)
+    truthy("today allowed", second:_finishByPreview("2026-11-27"))
+end
+
+local function testDeadlineGoalWithPageTurns()
+    resetEnvironment()
+    local now = { value = at(2026, 11, 27, 10) }
+    local goal, state = makeInstance({ now = now, current = 500, total = 1000 })
+    truthy("finish-by goal set", goal:_setPercentGoal({ pace = "deadline", deadline = "2026-12-03" }))
+    local today = goal:_percentGoalState()
+    near("50% left over 7 days", today.target, 50 / 7)
+    near("starts at zero today", today.read, 0)
+    contains("status bar shows percent goal", goal:_statusBarText(), "0.0/7.1% book/day")
+    for page = 501, 572 do turnTo(goal, state, page) end
+    near("72 pages of 1000 read", goal:_percentGoalState().read, 7.2)
+    contains("status bar reached", goal:_statusBarText(), "✓ 7.2/7.1% book/day")
+    truthy("reached notification", shownText("Daily % goal reached"))
+
+    -- Next morning the target is recalculated from what is left.
+    now.value = at(2026, 11, 28, 9)
+    local next_day = goal:_percentGoalState()
+    near("re-paced target", next_day.target, (100 - 57.2) / 6)
+    local days = historyBy(goal, "percent")
+    equal("yesterday archived", days[1] and days[1].date, "2026-11-27")
+    equal("yesterday reached", days[1] and days[1].status, "reached")
+
+    -- Jumping to the endnotes adds only the page read there.
+    turnTo(goal, state, 990)
+    turnTo(goal, state, 572)
+    for page = 573, 582 do turnTo(goal, state, page) end
+    near("jump counts one page, then ten more", goal:_percentGoalState().read, 1.1)
+
+    -- Missed days re-pace instead of carrying over.
+    now.value = at(2026, 12, 1, 9)
+    local later = goal:_percentGoalState()
+    near("re-paced after missed days", later.target, (100 - 58.3) / 3, 0.05)
+    equal("missed gap days archived", #historyBy(goal, "percent"), 4)
+
+    -- Deadline passes without finishing.
+    now.value = at(2026, 12, 4, 9)
+    equal("expired goal is removed", goal:_percentGoalState(), nil)
+    local final = historyBy(goal, "percent-goal")
+    equal("expiry recorded", final[1] and final[1].status, "expired")
+    truthy("expiry announced", shownText("ended on"))
+end
+
+local function testFixedPaceCarriesOver()
+    resetEnvironment()
+    local now = { value = at(2026, 11, 27, 10) }
+    local goal, state = makeInstance({ now = now, current = 100, total = 1000 })
+    truthy("fixed goal set", goal:_setPercentGoal({ pace = "fixed", percent_per_day = 5 }))
+    for page = 101, 120 do turnTo(goal, state, page) end
+    near("2% read", goal:_percentGoalState().read, 2)
+    now.value = at(2026, 11, 28, 9)
+    near("3% shortfall carried", goal:_percentGoalState().target, 8)
+    equal("fixed goal rejects 0", goal:_setPercentGoal({ pace = "fixed", percent_per_day = 0 }), false)
+end
+
+local function testFinishingTheBook()
+    resetEnvironment()
+    local now = { value = at(2026, 11, 27, 10) }
+    local goal, state, _now, doc_store = makeInstance({ now = now, current = 90, total = 100 })
+    goal:_setPercentGoal({ pace = "deadline", deadline = "2026-12-17" })
+    for page = 91, 98 do turnTo(goal, state, page) end
+    truthy("finished at 98% coverage", goal.book_percent == nil)
+    local final = historyBy(goal, "percent-goal")
+    equal("finish recorded", final[1] and final[1].status, "finished")
+    truthy("finish announced", shownText("Book finished"))
+    equal("finished goal cleared from document", doc_store.reading_goal.book_percent, nil)
+
+    -- KOReader marking the book complete also finishes it, but not when the
+    -- goal was set on an already-complete book (a re-read).
+    resetEnvironment()
+    local reread, reread_state, _n, reread_store = makeInstance({ now = now, current = 1, total = 100,
+        doc_store = { summary = { status = "complete" } } })
+    reread:_setPercentGoal({ pace = "fixed", percent_per_day = 5 })
+    turnTo(reread, reread_state, 3)
+    truthy("re-read of a complete book keeps going", reread.book_percent ~= nil)
+    resetEnvironment()
+    local marked, marked_state, _m, marked_store = makeInstance({ now = now, current = 10, total = 100 })
+    marked:_setPercentGoal({ pace = "fixed", percent_per_day = 5 })
+    marked_store.summary = { status = "complete" }
+    turnTo(marked, marked_state, 11)
+    truthy("marking complete finishes the goal", marked.book_percent == nil)
+end
+
+local function testPercentGoalAcrossDevicesWithStatistics()
+    resetEnvironment()
+    local fx = newFixture()
+    local book = fx:addBook("The Book", "md5-book", 300)
+    local now = { value = at(2026, 11, 27, 7) }
+    -- Last month's full read of the book must not count (this is a re-read
+    -- from the middle, and only reading since the goal was set counts).
+    fx:read(book, 1, 300, at(2026, 10, 1, 8), 300, 6)
+    local oasis, oasis_state = makeInstance({ db_path = fx.path, md5 = "md5-book", now = now,
+        source = "statistics", current = 150, total = 300 })
+    truthy("goal set at 50%", oasis:_setPercentGoal({ pace = "deadline", deadline = "2026-12-03" }))
+    near("target from position, not old statistics", oasis:_percentGoalState().target, 50 / 7)
+
+    fx:read(book, 151, 180, at(2026, 11, 27, 8), 300)  -- Oasis: 50% to 60%
+    fx:read(book, 247, 287, at(2026, 11, 27, 19), 410) -- Palma: 60% to 70% in a 410-page layout
+    now.value = at(2026, 11, 27, 21)
+    oasis:_refreshStatisticsProgress(true)
+    near("both devices' reading counts", oasis:_percentGoalState().read, 20, 0.3)
+    oasis_state.current = 160
+    oasis:onPageUpdate(160)
+    near("page turns add nothing in statistics mode", oasis:_percentGoalState().read, 20, 0.3)
+
+    -- The Palma has its own copy of the goal (set at the same point) and its own layout.
+    local palma = makeInstance({ db_path = fx.path, md5 = "md5-book", now = { value = at(2026, 11, 27, 7) },
+        source = "statistics", current = 205, total = 410, file = "/storage/Books/the-book.epub" })
+    palma:_setPercentGoal({ pace = "deadline", deadline = "2026-12-03" })
+    palma._now = function() return at(2026, 11, 27, 21) end
+    palma:_refreshStatisticsProgress(true)
+    near("same percentage on the other layout", palma:_percentGoalState().read, 20, 0.3)
+
+    -- The next day starts from the combined coverage.
+    now.value = at(2026, 11, 28, 9)
+    oasis:_refreshStatisticsProgress(true)
+    near("re-paced from 70%", oasis:_percentGoalState().target, 30 / 6, 0.1)
+    local days = historyBy(oasis, "percent")
+    equal("day archived from statistics", days[1] and days[1].source, "statistics")
+    near("archived read", days[1] and days[1].read, 20, 0.3)
+
+    -- Switching to page turns keeps the coverage and continues from it.
+    truthy("switch to page turns", oasis:_setProgressSource("page_turn"))
+    oasis_state.current = 210
+    oasis:onPageUpdate(210)
+    for page = 211, 225 do turnTo(oasis, oasis_state, page) end
+    near("page turns continue past combined coverage", oasis:_percentGoalState().read, 5, 0.5)
+    fx:remove()
+end
+
+local function testPercentGoalPersistsAndStops()
+    resetEnvironment()
+    local now = { value = at(2026, 11, 27, 10) }
+    local goal, state, _n, doc_store = makeInstance({ now = now, current = 100, total = 1000 })
+    goal:_setPercentGoal({ pace = "fixed", percent_per_day = 3 })
+    for page = 101, 110 do turnTo(goal, state, page) end
+    truthy("stored in the document", doc_store.reading_goal.book_percent)
+    local reopened = makeInstance({ now = now, current = 110, total = 1000, doc_store = doc_store })
+    reopened:onReaderReady()
+    near("restored after reopening", reopened:_percentGoalState().read, 1)
+    truthy("page goals untouched", reopened.book_daily == nil)
+    reopened:_stopPercentGoal()
+    equal("stopped", reopened.book_percent, nil)
+    local final = historyBy(reopened, "percent-goal")
+    equal("stop recorded", final[1] and final[1].status, "stopped")
+end
+
 testBasicDailyAggregation()
 testMultipleBooks()
 testDuplicatePageRecords()
@@ -730,6 +937,13 @@ testProviderSwitching()
 testStablePageGoalsStayOnPageTurns()
 testFailurePreservesLastValue()
 testMigrationFromVersion4()
+testCoverageMath()
+testFinishByPreviewExamples()
+testDeadlineGoalWithPageTurns()
+testFixedPaceCarriesOver()
+testFinishingTheBook()
+testPercentGoalAcrossDevicesWithStatistics()
+testPercentGoalPersistsAndStops()
 
 if failures > 0 then
     io.stderr:write(string.format("%d/%d assertions failed\n", failures, assertions))
