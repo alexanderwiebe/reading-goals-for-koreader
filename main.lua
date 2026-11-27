@@ -1803,6 +1803,7 @@ function ReadingGoal:_showPercentGoalDialog(touchmenu_instance)
             },
         },
     }
+    self:addCheckboxes(dlg)
     UIManager:show(dlg)
 end
 

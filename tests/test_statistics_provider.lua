@@ -902,6 +902,25 @@ local function testPercentGoalAcrossDevicesWithStatistics()
     fx:remove()
 end
 
+local function testPercentGoalStatusBars()
+    resetEnvironment()
+    local now = { value = at(2026, 11, 27, 10) }
+    local goal, state = makeInstance({ now = now, current = 500, total = 1000 })
+    goal:_setPercentGoal({ pace = "deadline", deadline = "2026-12-03" })
+    equal("status bar turned on with the goal", goal.settings.show_value_in_footer, true)
+    for page = 501, 540 do turnTo(goal, state, page) end
+    equal("status bar text", goal.additional_footer_content_func(), "G: 4.0/7.1% book/day")
+    goal.settings.show_value_in_header = true
+    equal("alt status bar text", goal.additional_header_content_func(), "⚑ 4.0/7.1% book/day")
+    shown = {}
+    goal:_showPercentGoalDialog()
+    local dialog = shown[#shown]
+    local labels = {}
+    for _, widget in ipairs(dialog and dialog.widgets or {}) do labels[#labels + 1] = widget.text end
+    contains("dialog offers alt status bar", table.concat(labels, "|"), "Show goal in alt status bar")
+    contains("dialog offers status bar", table.concat(labels, "|"), "Show goal in status bar")
+end
+
 local function testPercentGoalPersistsAndStops()
     resetEnvironment()
     local now = { value = at(2026, 11, 27, 10) }
@@ -944,6 +963,7 @@ testFixedPaceCarriesOver()
 testFinishingTheBook()
 testPercentGoalAcrossDevicesWithStatistics()
 testPercentGoalPersistsAndStops()
+testPercentGoalStatusBars()
 
 if failures > 0 then
     io.stderr:write(string.format("%d/%d assertions failed\n", failures, assertions))
