@@ -366,7 +366,7 @@ function ReadingGoal:onSyncBookStats()
     return false
 end
 
-function ReadingGoal:_statisticsStatusText()
+function ReadingGoal:_statisticsStatusText(include_book_details)
     local provider = self.statistics_provider
     if not provider then return _("Statistics provider unavailable.") end
     local status = provider:getStatus()
@@ -394,7 +394,48 @@ function ReadingGoal:_statisticsStatusText()
     if status.book == "not_found" then
         lines[#lines + 1] = _("This book has no reading statistics yet, so this-book goals show 0.")
     end
+    if include_book_details and self.ui and self.ui.document then
+        local window = PeriodClock.window(self:_todayPercentKey(), "daily", self:_statisticsDayOffset())
+        local ok, info = pcall(provider.diagnoseBook, provider, window)
+        if ok and info then
+            lines[#lines + 1] = ""
+            lines[#lines + 1] = T(_("This book has %1 statistics record(s)."), info.records)
+            if info.by_title > 0 then
+                lines[#lines + 1] = T(_("%1 of them matched by title and author: the file differs on another device."), info.by_title)
+            end
+            lines[#lines + 1] = T(_("Today on this device's layout (%1 pages): %2 pages read."), info.local_total or "?", info.local_pages)
+            lines[#lines + 1] = T(_("Today on other layouts (other devices): %1 pages read."), info.other_pages)
+            if info.other_pages == 0 then
+                lines[#lines + 1] = _("No reading from other devices yet. Run Sync now on the other device first, then on this one.")
+            end
+        end
+    end
     return table.concat(lines, "\n")
+end
+
+--- Run KOReader's own statistics sync (the same as Reading statistics → Sync
+-- now), then re-read the database once the merge has had time to finish.
+function ReadingGoal:_syncStatisticsNow()
+    local stats = self.ui and self.ui.statistics
+    if not stats or not stats.onSyncBookStats then
+        UIManager:show(InfoMessage:new{ text = _("Reading statistics are not available.") })
+        return
+    end
+    if stats.canSync and not stats:canSync() then
+        UIManager:show(InfoMessage:new{
+            text = _("Set a cloud sync server first: Reading statistics → Settings → Cloud sync."),
+        })
+        return
+    end
+    stats:onSyncBookStats(true)
+    for _, delay in ipairs({ 5, 20 }) do
+        UIManager:scheduleIn(delay, function()
+            if self.ui and self.ui.document and self.statistics_provider then
+                self.statistics_provider:reset()
+                self:_refreshStatisticsProgress(true)
+            end
+        end)
+    end
 end
 
 function ReadingGoal:_progressSourceMenu()
@@ -468,6 +509,13 @@ function ReadingGoal:_progressSourceMenu()
             end,
         },
         {
+            text = _("Sync statistics now"),
+            keep_menu_open = true,
+            enabled_func = function() return self:_progressSource() == PROGRESS_SOURCE_STATISTICS end,
+            help_text = _("Runs KOReader's reading statistics sync (the same as Reading statistics → Sync now), then refreshes your goals. Sync on the device you read on first, then on the other one."),
+            callback = function() self:_syncStatisticsNow() end,
+        },
+        {
             text = _("Refresh now"),
             keep_menu_open = true,
             enabled_func = function() return self:_progressSource() == PROGRESS_SOURCE_STATISTICS end,
@@ -483,8 +531,9 @@ function ReadingGoal:_progressSourceMenu()
             keep_menu_open = true,
             enabled_func = function() return self:_progressSource() == PROGRESS_SOURCE_STATISTICS end,
             callback = function()
-                self:_refreshStatisticsProgress(false)
-                UIManager:show(InfoMessage:new{ text = self:_statisticsStatusText() })
+                if self.statistics_provider then self.statistics_provider:reset() end
+                self:_refreshStatisticsProgress(true)
+                UIManager:show(InfoMessage:new{ text = self:_statisticsStatusText(true) })
             end,
         },
     }

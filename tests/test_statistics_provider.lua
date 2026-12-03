@@ -921,6 +921,74 @@ local function testPercentGoalStatusBars()
     contains("dialog offers status bar", table.concat(labels, "|"), "Show goal in status bar")
 end
 
+local function testDifferentFilesOfTheSameBook()
+    resetEnvironment()
+    local fx = newFixture()
+    -- Oasis copy and Palma copy have different fingerprints (Calibre rewrote one).
+    local oasis_row = fx:addBook("War and Peace", "md5-oasis", 1200, "Leo Tolstoy")
+    local now = { value = at(2026, 12, 2, 7) }
+    local goal, state = makeInstance({ db_path = fx.path, md5 = "md5-oasis", now = now, source = "statistics",
+        current = 600, total = 1200 })
+    goal.ui.doc_props = { display_title = "War and Peace", authors = "Leo Tolstoy" }
+    goal:_setPercentGoal({ pace = "fixed", percent_per_day = 2 })
+    goal:_setPeriodicGoal("book", "daily", 30, "normal")
+    fx:read(oasis_row, 601, 612, at(2026, 12, 2, 8), 1200) -- 12 of 1200 pages = 1%
+
+    -- Before sync: only this device.
+    now.value = at(2026, 12, 2, 9)
+    goal:_refreshStatisticsProgress(true)
+    near("before sync: this device only", goal:_percentGoalState().read, 1, 0.01)
+
+    -- Sync brings the Palma's record for its own copy, with different case.
+    local palma_row = fx:addBook("war and peace ", "md5-palma", 900, "leo tolstoy")
+    local other = fx:addBook("War and Peace", "md5-other-author", 500, "Somebody Else")
+    fx:read(palma_row, 460, 477, at(2026, 12, 2, 12), 900) -- 18 pages of 900 = 2%
+    fx:read(other, 1, 50, at(2026, 12, 2, 12), 500)
+    now.value = at(2026, 12, 2, 13)
+    goal:_refreshStatisticsProgress(true)
+    near("after sync: both copies count, without reopening", goal:_percentGoalState().read, 3, 0.01)
+    equal("page goal also sees both copies", goal:_getDailyWeeklyRead(goal.book_daily), 30)
+
+    local status = goal:_statisticsStatusText(true)
+    contains("diagnostic counts records", status, "This book has 2 statistics record(s).")
+    contains("diagnostic explains title match", status, "1 of them matched by title and author")
+    contains("diagnostic shows other devices", status, "Today on other layouts (other devices): 18 pages read.")
+
+    -- Nothing synced yet from other devices: say so.
+    resetEnvironment()
+    local fx2 = newFixture()
+    local only = fx2:addBook("Solo", "md5-solo", 300, "A")
+    fx2:read(only, 1, 5, at(2026, 12, 2, 8), 300)
+    local lonely = makeInstance({ db_path = fx2.path, md5 = "md5-solo", now = { value = at(2026, 12, 2, 9) },
+        source = "statistics", total = 300 })
+    lonely:_setPercentGoal({ pace = "fixed", percent_per_day = 2 })
+    contains("hint to sync", lonely:_statisticsStatusText(true), "Run Sync now on the other device first")
+    fx:remove()
+    fx2:remove()
+end
+
+local function testSyncNowUsesKOReaderSync()
+    resetEnvironment()
+    local synced = 0
+    local goal = makeInstance({ source = "statistics", statistics = {
+        settings = { is_enabled = true },
+        canSync = function() return true end,
+        onSyncBookStats = function(_, interactive) if interactive then synced = synced + 1 end end,
+    } })
+    goal:_syncStatisticsNow()
+    equal("KOReader sync triggered", synced, 1)
+    truthy("refresh scheduled after sync", #scheduled >= 2)
+    resetEnvironment()
+    local unset = makeInstance({ source = "statistics", statistics = {
+        settings = { is_enabled = true },
+        canSync = function() return false end,
+        onSyncBookStats = function() synced = synced + 1 end,
+    } })
+    unset:_syncStatisticsNow()
+    equal("no sync without a server", synced, 1)
+    truthy("explains how to set a server", shownText("Cloud sync"))
+end
+
 local function testPercentGoalPersistsAndStops()
     resetEnvironment()
     local now = { value = at(2026, 11, 27, 10) }
@@ -964,6 +1032,8 @@ testFinishingTheBook()
 testPercentGoalAcrossDevicesWithStatistics()
 testPercentGoalPersistsAndStops()
 testPercentGoalStatusBars()
+testDifferentFilesOfTheSameBook()
+testSyncNowUsesKOReaderSync()
 
 if failures > 0 then
     io.stderr:write(string.format("%d/%d assertions failed\n", failures, assertions))

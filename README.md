@@ -123,7 +123,9 @@ settings that appear with this source:
 
 - **refresh interval**: how often the database is read again (30, 60, or 120 seconds). progress also refreshes when a book opens, when the device wakes, and when you open the reading goal menu.
 - **day starts at statistics timeline start**: uses the time set in reading statistics → settings → daily timeline starts at (for example 04:00, so late-night reading counts for the previous evening). uncheck to use midnight.
-- **refresh now** and **statistics status**: read the database immediately and show whether it was found, compatible, and matched to the current book.
+- **sync statistics now**: runs koreader's own statistics sync (reading statistics → sync now) and refreshes your goals. koreader never syncs statistics on its own, so sync on the device you read on, then on the other device.
+- **refresh now** and **statistics status**: read the database immediately and show whether it was found, compatible, and matched to the current book, and how many pages today came from this device versus other devices.
+- the same book counts as one even if its file differs between devices (for example after calibre writes metadata into it), as long as the title and author match.
 
 notes:
 

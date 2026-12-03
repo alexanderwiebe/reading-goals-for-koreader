@@ -62,6 +62,10 @@ The Statistics plugin keys books by `(title, authors, md5)` where md5 is KOReade
 
 All-books totals group by md5 as well, so two rows for the same file are one book there too.
 
+Update after testing on two devices: the same book can have *different* fingerprints on two devices, for example when Calibre writes metadata into the file it sends to one device. KOReader's sync then keeps two separate book records, and matching by fingerprint alone ignored the other device's reading. The resolver now also adds every record with the same title and authors (ignoring case and surrounding spaces) as the matched records or the open document. A book with the same title by a different author stays separate. Book ids are resolved again on every database read, so records added by a sync count without reopening the book.
+
+Reading statistics → Sync now is manual in KOReader. The plugin's "Sync statistics now" item runs that same sync and refreshes afterwards; "Statistics status" shows how many records matched the book and how many pages today came from this device's layout versus other layouts, which tells you whether the other device's reading has arrived.
+
 ### Unflushed local pages
 
 The Statistics plugin keeps page timings in memory and writes them to the database only every 50 page turns, when the book closes, and on some other events. Without help, local progress would lag by up to 50 pages. The provider adds pages from `ui.statistics.page_stat` that have a positive duration, fall in the window, and are not already in the database result. When the in-memory list shrinks (a flush happened) the cached query is dropped, so pages never disappear between the two.

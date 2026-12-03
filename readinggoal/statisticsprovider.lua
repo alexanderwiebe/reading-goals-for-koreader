@@ -144,9 +144,27 @@ function StatisticsProvider:_documentMD5(file)
     return nil
 end
 
+function StatisticsProvider:_documentTitleAuthors()
+    local stats = self:_statsPlugin()
+    if stats and type(stats.data) == "table" and type(stats.data.title) == "string" then
+        return stats.data.title, stats.data.authors
+    end
+    local ui = self:_ui()
+    local props = ui and ui.doc_props
+    if type(props) == "table" then
+        return props.display_title or props.title, props.authors
+    end
+    return nil, nil
+end
+
 --- Resolve the open document to its statistics book ids.
--- Matching uses the same partial MD5 fingerprint as the Statistics plugin,
--- never the title alone or the file path (paths differ between devices).
+-- 1. Every record with the same partial MD5 fingerprint as this file (the
+--    Statistics plugin's own identity), plus the plugin's current record.
+-- 2. Every record with the same title and authors as those, because copies
+--    of one book can have different fingerprints on different devices.
+-- Never the title alone or the file path (paths differ between devices).
+-- Resolved again on every database read, so records added by a sync are
+-- picked up without reopening the book.
 function StatisticsProvider:_resolveBookIds(conn)
     local file = self:_documentFile()
     if not file then
@@ -154,23 +172,68 @@ function StatisticsProvider:_resolveBookIds(conn)
         self.book_status = { code = "no_document" }
         return {}
     end
-    if self.book and self.book.file == file and #self.book.ids > 0 then
-        return self.book.ids
-    end
     local md5 = (self.book and self.book.file == file and self.book.md5) or self:_documentMD5(file)
     local ids = md5 and StatsDB.findBookIdsByMD5(conn, md5) or {}
+    local seen = {}
+    for _, id in ipairs(ids) do seen[id] = true end
     local stats = self:_statsPlugin()
     local stats_id = stats and tonumber(stats.id_curr_book)
-    if stats_id then
-        local present = false
-        for _, id in ipairs(ids) do
-            if id == stats_id then present = true break end
-        end
-        if not present then ids[#ids + 1] = stats_id end
+    if stats_id and not seen[stats_id] then
+        ids[#ids + 1] = stats_id
+        seen[stats_id] = true
     end
+    local by_fingerprint = #ids
+    local title, authors = self:_documentTitleAuthors()
+    for _, id in ipairs(StatsDB.findBookIdsByTitleAuthors(conn, ids, title, authors)) do
+        if not seen[id] then
+            ids[#ids + 1] = id
+            seen[id] = true
+        end
+    end
+    table.sort(ids)
     self.book = { file = file, md5 = md5, ids = ids }
-    self.book_status = { code = #ids > 0 and "matched" or "not_found", ids = ids }
+    self.book_status = {
+        code = #ids > 0 and "matched" or "not_found",
+        ids = ids,
+        by_fingerprint = by_fingerprint,
+        by_title = #ids - by_fingerprint,
+    }
     return ids
+end
+
+--- What the database holds for the open book today, for troubleshooting.
+-- @return { records, by_title, local_pages_count, local_layout_pages, other_layout_pages } or nil, code
+function StatisticsProvider:diagnoseBook(window)
+    if not window then return nil, "error" end
+    local result, code = self.db:withConnection(function(conn)
+        local ids = self:_resolveBookIds(conn)
+        return { ids = ids, layouts = StatsDB.bookLayouts(conn, ids, window.start_ts, window.end_ts) }
+    end)
+    if not result then return nil, code end
+    local stats = self:_statsPlugin()
+    local ui = self:_ui()
+    local local_total = tonumber(stats and stats.data and stats.data.pages)
+    if not local_total and ui and ui.document and ui.document.getPageCount then
+        local ok, count = pcall(ui.document.getPageCount, ui.document)
+        if ok then local_total = tonumber(count) end
+    end
+    local local_pages, other_pages, other_layouts = 0, 0, 0
+    for total, pages in pairs(result.layouts) do
+        if local_total and total == local_total then
+            local_pages = local_pages + pages
+        else
+            other_pages = other_pages + pages
+            other_layouts = other_layouts + 1
+        end
+    end
+    return {
+        records = #result.ids,
+        by_title = self.book_status and self.book_status.by_title or 0,
+        local_total = local_total,
+        local_pages = local_pages,
+        other_pages = other_pages,
+        other_layouts = other_layouts,
+    }
 end
 
 -- Unflushed local statistics --------------------------------------------------

@@ -157,6 +157,65 @@ function StatsDB.findBookIdsByMD5(conn, md5)
     return ids
 end
 
+--- Book ids that share a title and authors with any of `ids`, or with the
+-- given title and authors. Matching ignores case and surrounding spaces.
+-- Copies of one book can have different fingerprints on two devices (for
+-- example when Calibre writes metadata into the file on send), and KOReader's
+-- sync then keeps them as separate books.
+function StatsDB.findBookIdsByTitleAuthors(conn, ids, title, authors)
+    local found = {}
+    local clauses, binds = {}, {}
+    if type(ids) == "table" and #ids > 0 then
+        local placeholders = {}
+        for index, id in ipairs(ids) do
+            placeholders[index] = "?"
+            binds[#binds + 1] = id
+        end
+        clauses[#clauses + 1] = string.format([[EXISTS (
+            SELECT 1 FROM book AS m WHERE m.id IN (%s)
+              AND lower(trim(m.title)) = lower(trim(b.title))
+              AND lower(trim(coalesce(m.authors, ''))) = lower(trim(coalesce(b.authors, ''))))]],
+            table.concat(placeholders, ", "))
+    end
+    if type(title) == "string" and title:match("%S") then
+        clauses[#clauses + 1] = "(lower(trim(b.title)) = lower(trim(?)) AND lower(trim(coalesce(b.authors, ''))) = lower(trim(?)))"
+        binds[#binds + 1] = title
+        binds[#binds + 1] = type(authors) == "string" and authors or ""
+    end
+    if #clauses == 0 then return found end
+    StatsDB.query(conn, string.format([[
+        SELECT DISTINCT b.id FROM book AS b
+        WHERE trim(coalesce(b.title, '')) <> '' AND (%s)
+        ORDER BY b.id;
+    ]], table.concat(clauses, " OR ")), binds, function(row)
+        local id = tonumber(row[1])
+        if id then found[#found + 1] = id end
+    end)
+    return found
+end
+
+--- Distinct pages per layout (total_pages) for the given book ids in a window.
+-- @return map total_pages -> page count
+function StatsDB.bookLayouts(conn, ids, start_ts, end_ts)
+    local layouts = {}
+    if type(ids) ~= "table" or #ids == 0 then return layouts end
+    local placeholders, binds = {}, {}
+    for index, id in ipairs(ids) do
+        placeholders[index] = "?"
+        binds[index] = id
+    end
+    binds[#binds + 1] = start_ts
+    binds[#binds + 1] = end_ts
+    StatsDB.query(conn, string.format([[
+        SELECT total_pages, count(DISTINCT page) FROM page_stat_data
+        WHERE id_book IN (%s) AND start_time >= ? AND start_time < ? AND duration > 0
+        GROUP BY total_pages;
+    ]], table.concat(placeholders, ", ")), binds, function(row)
+        layouts[tonumber(row[1]) or 0] = tonumber(row[2]) or 0
+    end)
+    return layouts
+end
+
 --[[
 Page identity.
 
