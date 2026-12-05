@@ -746,15 +746,18 @@ local function testCoverageMath()
     equal("past deadline is zero days", BookCoverage.daysInclusive("2026-12-04", "2026-12-03"), 0)
     near("example 1: whole book by Dec 17", BookCoverage.dailyTarget(1, 21), 100 / 21)
     near("example 2: half the book by Dec 3", BookCoverage.dailyTarget(0.5, 7), 50 / 7)
-    local merged = BookCoverage.merge({ { 0.5, 0.6 }, { 0, 0.1 }, { 0.55, 0.7 }, { 0.1, 0.2 } })
-    equal("merge joins touching and overlapping", #merged, 2)
-    near("merged measure", BookCoverage.measure(merged), 0.4, 1e-9)
-    local added, before, after = BookCoverage.added({ { 0, 0.5 } }, { { 0.45, 0.55 }, { 0.98, 0.99 } })
-    near("re-read part adds nothing, jump adds only what was read", added, 0.06, 1e-9)
-    near("before", before, 0.5, 1e-9)
-    near("after", after, 0.56, 1e-9)
-    local layouts = BookCoverage.fromPageKeys({ ["300:151"] = true, ["410:206"] = true })
-    truthy("pages from two layouts become fractions", #layouts >= 1)
+    -- Page sets compare pages within one layout only.
+    local set = {}
+    BookCoverage.pageSetAddRange(set, 3441, 1, 300)
+    BookCoverage.pageSetAddRange(set, 3441, 299, 320)
+    equal("ranges merge", #set["3441"], 1)
+    truthy("page in set", BookCoverage.pageSetHas(set, 3441, 310))
+    equal("same page number, other layout, not in set", BookCoverage.pageSetHas(set, 4600, 310), false)
+    near("one page is worth 1/total", BookCoverage.newShare({ ["3441:321"] = true }, {}, set), 1 / 3441, 1e-12)
+    near("re-read in same layout adds nothing", BookCoverage.newShare({ ["3441:100"] = true }, {}, set), 0, 1e-12)
+    near("zoom does not change the share", BookCoverage.newShare({ ["4600:1"] = true, ["4600:2"] = true }, {}, {})
+        * 4600, 2, 1e-9)
+    equal("invalid keys ignored", BookCoverage.parseKey("10:11"), nil)
 end
 
 local function testFinishByPreviewExamples()
@@ -952,7 +955,7 @@ local function testDifferentFilesOfTheSameBook()
     local status = goal:_statisticsStatusText(true)
     contains("diagnostic counts records", status, "This book has 2 statistics record(s).")
     contains("diagnostic explains title match", status, "1 of them matched by title and author")
-    contains("diagnostic shows other devices", status, "Today on other layouts (other devices): 18 pages read.")
+    contains("diagnostic shows other devices", status, "Today on other layouts (another device, or a font, zoom, or rotation change): 18 pages read.")
 
     -- Nothing synced yet from other devices: say so.
     resetEnvironment()
@@ -987,6 +990,62 @@ local function testSyncNowUsesKOReaderSync()
     unset:_syncStatisticsNow()
     equal("no sync without a server", synced, 1)
     truthy("explains how to set a server", shownText("Cloud sync"))
+end
+
+local function testZoomDoesNotChangePercentage()
+    -- Your Dec 4: an hour zoomed in (60 pages of a 4,600-page layout), then
+    -- zoomed out (57 pages of a 3,441-page layout), with earlier days read in
+    -- other layouts on both devices.
+    resetEnvironment()
+    local fx = newFixture()
+    local ZOOM_IN, ZOOM_OUT, OASIS = 4600, 3441, 2800
+    local book = fx:addBook("War and Peace", "md5-wp", ZOOM_OUT, "Leo Tolstoy")
+    local now = { value = at(2026, 12, 2, 7) }
+    local goal = makeInstance({ db_path = fx.path, md5 = "md5-wp", now = now, source = "statistics",
+        current = 300, total = ZOOM_OUT })
+    goal:_setPercentGoal({ pace = "deadline", deadline = "2026-12-30" })
+    -- Dec 2 and 3: Boox zoomed out and the Oasis, pages beyond the start.
+    fx:read(book, 301, 360, at(2026, 12, 2, 20), ZOOM_OUT)
+    fx:read(book, 250, 300, at(2026, 12, 3, 8), OASIS)
+    fx:read(book, 361, 380, at(2026, 12, 3, 20), ZOOM_OUT)
+    -- Dec 4 morning zoomed in, then zoomed out for the rest of the day.
+    local p = math.floor(380 / ZOOM_OUT * ZOOM_IN)
+    fx:read(book, p + 1, p + 60, at(2026, 12, 4, 7), ZOOM_IN, 60)
+    local q = math.floor((p + 60) / ZOOM_IN * ZOOM_OUT)
+    fx:read(book, q + 1, q + 57, at(2026, 12, 4, 19), ZOOM_OUT, 60)
+    now.value = at(2026, 12, 4, 21)
+    goal:_refreshStatisticsProgress(true)
+    near("both zoom levels count fully", goal:_percentGoalState().read, (60 / ZOOM_IN + 57 / ZOOM_OUT) * 100, 0.01)
+    local days = {}
+    for _, entry in ipairs(historyBy(goal, "percent")) do days[entry.date] = entry.read end
+    near("Dec 3 includes the Oasis pages", days["2026-12-03"], (51 / OASIS + 20 / ZOOM_OUT) * 100, 0.06)
+    -- Re-reading yesterday's pages in the same layout adds nothing.
+    fx:read(book, 361, 380, at(2026, 12, 4, 20), ZOOM_OUT)
+    now.value = now.value + 120
+    goal:_refreshStatisticsProgress(true)
+    near("same-layout re-read adds nothing", goal:_percentGoalState().read, (60 / ZOOM_IN + 57 / ZOOM_OUT) * 100, 0.01)
+    -- Book completed = start position + everything counted.
+    local expected = 300 / ZOOM_OUT + 60 / ZOOM_OUT + 51 / OASIS + 20 / ZOOM_OUT + 60 / ZOOM_IN + 57 / ZOOM_OUT
+    near("share of book completed", goal:_percentGoalState().covered, expected, 0.0005)
+    fx:remove()
+end
+
+local function testMigratesIntervalGoals()
+    resetEnvironment()
+    local now = { value = at(2026, 12, 4, 9) }
+    local doc_store = { reading_goal = { book_percent = {
+        goal_id = "book-percent-1", kind = "percent", scope = "book", mode = "daily", page_mode = "normal",
+        pace = "deadline", deadline = "2026-12-30", created_at = at(2026, 12, 2, 7), active = true,
+        covered = { { 0, 0.1 }, { 0.2, 0.25 } }, archived_periods = {},
+        log = { ["2026-12-04"] = { percent_read = 1.3, effective_target = 3.4, intervals = { { 0.2, 0.25 } } } },
+    } } }
+    local goal, state = makeInstance({ now = now, current = 900, total = 3441, doc_store = doc_store })
+    goal:onReaderReady()
+    local migrated = goal.book_percent
+    near("covered share becomes the starting point", migrated.start_fraction, 0.15, 1e-9)
+    equal("old intervals removed", migrated.covered, nil)
+    for page = 901, 910 do turnTo(goal, state, page) end
+    near("counting continues per layout", goal:_percentGoalState().read, 10 / 3441 * 100, 0.001)
 end
 
 local function testPercentGoalPersistsAndStops()
@@ -1034,6 +1093,8 @@ testPercentGoalPersistsAndStops()
 testPercentGoalStatusBars()
 testDifferentFilesOfTheSameBook()
 testSyncNowUsesKOReaderSync()
+testZoomDoesNotChangePercentage()
+testMigratesIntervalGoals()
 
 if failures > 0 then
     io.stderr:write(string.format("%d/%d assertions failed\n", failures, assertions))

@@ -91,11 +91,12 @@ choose **recurring goals → set daily % goal (this book)** and either:
 
 how it works:
 
-- progress is the share of the book newly read today. everything before your position when you set the goal counts as already read.
-- re-reading or flipping back adds nothing. jumping to the endnotes adds only the pages you actually read there.
+- progress is the share of the book in pages newly read today. each page is worth 1 / the page count of the layout you read it in, so zoom, font size, rotation, and device do not change the percentage.
+- everything before your position when you set the goal counts as already read.
+- re-reading pages adds nothing (in the same layout). jumping to the endnotes adds only the pages you actually read there.
 - with a finish date, the daily target is fixed for the day and recalculated each morning from what is left. a missed day spreads over the remaining days instead of piling onto tomorrow.
 - with a fixed percentage, a missed day's shortfall carries over to the next day, like the page goals.
-- percentages are fractions of the book, so they match across devices with different screens and fonts. with **koreader reading statistics** as the progress source, reading on every synced device counts toward the goal.
+- percentages match across devices with different screens and fonts. with **koreader reading statistics** as the progress source, reading on every synced device counts toward the goal.
 - the goal finishes when 98% of the book is covered or koreader marks the book finished. if the finish date passes first, the goal ends and the result goes into history.
 - the goal is stored with the book on each device, so set it on each device you read on.
 

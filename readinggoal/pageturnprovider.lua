@@ -65,24 +65,22 @@ function PageTurnProvider:onPosition(goal, period, position, book_path)
     return false
 end
 
---- Book coverage for a daily percentage goal from pages turned onto on this
--- device today. Earlier coverage is kept by the goal itself.
+--- Pages for a daily percentage goal: pages turned onto on this device
+-- today. Pages counted on earlier days are kept by the goal itself.
 function PageTurnProvider:getBookCoverage(_goal, period, _window)
-    return {
-        ok = true,
-        prior = {},
-        today = BookCoverage.merge(period and period.intervals or {}),
-        source = self.source,
-    }
+    return { ok = true, today_keys = period and period.pages or {}, prior_keys = {}, source = self.source }
 end
 
---- Record the page the reader is on as read today.
+--- Record the page the reader is on as read today, in its layout.
 function PageTurnProvider:onBookPosition(_goal, period, page, total)
-    local interval = BookCoverage.pageInterval(page, total)
-    if not period or not interval then return false end
-    local before = BookCoverage.measure(period.intervals)
-    period.intervals = BookCoverage.add(period.intervals, interval[1], interval[2])
-    return BookCoverage.measure(period.intervals) > before
+    if not period or not BookCoverage.parseKey(BookCoverage.key(tonumber(total) or 0, tonumber(page) or 0)) then
+        return false
+    end
+    period.pages = period.pages or {}
+    local key = BookCoverage.key(total, page)
+    if period.pages[key] then return false end
+    period.pages[key] = true
+    return true
 end
 
 function PageTurnProvider:invalidate() end

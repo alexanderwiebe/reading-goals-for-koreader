@@ -121,33 +121,32 @@ Added for multi-device reading, where page counts differ between screens.
 
 | Question | Decision |
 | --- | --- |
-| What counts as progress | The share of the book newly covered today (see below). |
+| What counts as progress | Pages newly read today, each worth 1 / its layout's page count (see below). |
 | Missed day, finish-by goal | Re-pace: today's target = remaining share ÷ days left. Fixed for the day, recalculated each morning. |
 | Missed day, fixed % goal | Carry the shortfall over, like the page goals. |
 | Day count for a finish date | Today and the finish date both count. Nov 27 to Dec 17 is 21 days. |
 | Where the goal is stored | Per book in the document settings (`reading_goal.book_percent`), like the other this-book goals. |
 
-### Coverage instead of a single "furthest point"
+### Counting: pages per layout, never compared across layouts
 
-The option chosen was "furthest point reached". A single furthest-point number has a failure case: one page read near the end (endnotes, a glossary, an accidental jump) moves the furthest point there, and nothing read before it would ever count again.
+Each page read is worth `1 / total_pages` of the book, where `total_pages` is the page count of the layout it was read in (`readinggoal/bookcoverage.lua`). Today's progress is the sum over the pages read today that this goal has not already counted *in the same layout*.
 
-The implementation keeps the same behaviour for normal reading but tracks coverage instead. Each page read is the slice `[(page - 1) / total_pages, page / total_pages)` of the book in the layout it was read in. Coverage is the union of those slices (`readinggoal/bookcoverage.lua`). Today's progress is how much today's slices add to what was covered when the day started.
+- Zoom, font size, orientation, status bar height, and device do not change the percentage: 60 pages of a 4,600-page layout and 45 pages of a 3,441-page layout are both about 1.3%.
+- Re-reading in the same layout adds nothing. Jumping to the endnotes adds only the pages read there.
+- Trade-off: re-reading the same passage after changing layout counts again. That is rare, and much better than losing real reading.
 
-- Reading forward from your position: identical to furthest point.
-- Re-reading or flipping back: adds nothing.
-- Jumping to the endnotes: adds only the pages read there.
-- Different layouts on different devices: slices are fractions of the book, so the same reading gives the same percentage everywhere.
+Share of the book completed = position when the goal was set + every day's counted progress. The finish-by pace is worked out from that. Pages before the starting position count as already read in the layout in use when the goal was set.
 
-Coverage starts as `[0, position)` when the goal is set: everything before your current position counts as read. With statistics as the source, only rows recorded after the goal was set are used for earlier days, so a re-read is not instantly "finished" by last month's statistics.
+History: the first version mapped every layout onto one line of book positions and counted only "not yet covered" positions. Different layouts do not line up exactly (chapter breaks, font metrics), so reading on one layout could fall inside positions another layout had already covered, and real reading disappeared. On Dec 4 this lost an hour of reading done zoomed in before zooming out. The test `testZoomDoesNotChangePercentage` reproduces the problem with a cross-device day: the old method lost most of a day's Oasis pages, and the new one counts them. Existing goals are migrated: their covered share becomes the starting point.
 
 ### Sources
 
-- Page turns: each page turned onto is added to today's slices on this device.
-- Reading statistics: today's slices come from `page_stat_data` in the day's window (plus unflushed pages from memory), and earlier days since the goal was set come from the database too, so reading on other devices counts. Switching from statistics to page turns copies what statistics knew into the goal so page-turn tracking continues from the same point.
+- Page turns: each page turned onto is added to today's pages on this device.
+- Reading statistics: today's pages come from `page_stat_data` in the day's window (plus unflushed pages from memory), and pages from earlier days since the goal was set come from the database too, so reading on other devices counts and is not counted twice. Switching from statistics to page turns copies those pages into the goal so page-turn tracking continues without counting them again.
 
 ### Ending
 
-- Finished: 98% of the book covered, or KOReader marks the book complete (unless it was already complete when the goal was set, which means a re-read).
+- Finished: 98% of the book completed, or KOReader marks the book complete (unless it was already complete when the goal was set, which means a re-read).
 - Expired: the finish date passed first.
 - Stopped or replaced by the user.
 

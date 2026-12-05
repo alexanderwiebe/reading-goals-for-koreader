@@ -1,97 +1,101 @@
 --[[
-Book coverage math for daily percentage goals.
+Book progress math for daily percentage goals.
 
-A page is the slice of the book [(page - 1) / total_pages, page / total_pages)
-in the layout it was read in. Coverage is the union of the slices read, kept
-as a sorted list of non-overlapping { start, end } intervals in [0, 1].
+Each page read is worth 1 / total_pages of the book, where total_pages is the
+page count of the layout it was read in. Sixty pages read zoomed in on a
+4,600-page layout and forty-five pages zoomed out on a 3,441-page layout are
+each about 1.3% of the book, so font size, zoom, orientation, and device do
+not change the percentage.
 
-"Percent read today" is how much of the book today's reading added to what
-was already covered before today. That gives the behaviour of "furthest point
-reached" for normal reading, while staying correct when:
-  - you re-read or flip back (already covered, adds nothing),
-  - you jump to the endnotes (adds only the pages actually read there,
-    not everything in between),
-  - the devices use different page counts (slices are fractions of the book).
+Pages are only ever compared with pages of the *same* layout. A page counts
+once per goal: re-reading it in the same layout adds nothing. Earlier versions
+mapped every layout onto one line of book positions and compared across
+layouts; small shifts between layouts made real reading look "already read",
+so that approach was dropped.
+
+A page set records pages already counted, per layout, as merged ranges:
+  { ["3441"] = { { 1, 300 }, { 310, 320 } }, ["4600"] = { { 405, 470 } } }
 ]]
 
 local BookCoverage = {}
 
-local EPSILON = 1e-9
-
---- Slice of the book covered by one page, or nil for invalid input.
-function BookCoverage.pageInterval(page, total)
-    page, total = tonumber(page), tonumber(total)
-    if not page or not total or total <= 0 or page < 1 or page > total then return nil end
-    return { (page - 1) / total, page / total }
+--- Parse a "total:page" key. Returns total, page or nil for invalid keys.
+function BookCoverage.parseKey(key)
+    local total, page = tostring(key):match("^(%d+):(%d+)$")
+    total, page = tonumber(total), tonumber(page)
+    if not total or not page or total <= 0 or page < 1 or page > total then return nil end
+    return total, page
 end
 
---- Sort and merge a list of intervals. Returns a new list.
-function BookCoverage.merge(intervals)
-    local list = {}
-    for _, interval in ipairs(intervals or {}) do
-        local a, b = tonumber(interval[1]), tonumber(interval[2])
-        if a and b and b > a then
-            list[#list + 1] = { math.max(0, a), math.min(1, b) }
-        end
+function BookCoverage.key(total, page)
+    return string.format("%d:%d", total, page)
+end
+
+--- Share of the book (0..1) one page is worth in its layout.
+function BookCoverage.pageShare(total)
+    total = tonumber(total)
+    if not total or total <= 0 then return 0 end
+    return 1 / total
+end
+
+local function ranges(set, total)
+    local name = tostring(math.floor(total))
+    set[name] = set[name] or {}
+    return set[name]
+end
+
+--- Is this page of this layout in the set?
+function BookCoverage.pageSetHas(set, total, page)
+    local list = set and set[tostring(math.floor(total))]
+    if not list then return false end
+    for _, range in ipairs(list) do
+        if page >= range[1] and page <= range[2] then return true end
     end
-    table.sort(list, function(x, y) return x[1] < y[1] end)
+    return false
+end
+
+--- Add pages first..last of one layout to the set, keeping ranges merged.
+function BookCoverage.pageSetAddRange(set, total, first, last)
+    total, first, last = tonumber(total), tonumber(first), tonumber(last)
+    if not total or total <= 0 or not first or not last then return set end
+    first, last = math.max(1, math.floor(first)), math.min(math.floor(total), math.floor(last))
+    if last < first then return set end
+    local list = ranges(set, total)
+    list[#list + 1] = { first, last }
+    table.sort(list, function(a, b) return a[1] < b[1] end)
     local merged = {}
-    for _, interval in ipairs(list) do
-        local last = merged[#merged]
-        if last and interval[1] <= last[2] + EPSILON then
-            if interval[2] > last[2] then last[2] = interval[2] end
+    for _, range in ipairs(list) do
+        local previous = merged[#merged]
+        if previous and range[1] <= previous[2] + 1 then
+            if range[2] > previous[2] then previous[2] = range[2] end
         else
-            merged[#merged + 1] = { interval[1], interval[2] }
+            merged[#merged + 1] = { range[1], range[2] }
         end
     end
-    return merged
+    set[tostring(math.floor(total))] = merged
+    return set
 end
 
-function BookCoverage.union(first, second)
-    local all = {}
-    for _, interval in ipairs(first or {}) do all[#all + 1] = interval end
-    for _, interval in ipairs(second or {}) do all[#all + 1] = interval end
-    return BookCoverage.merge(all)
-end
-
---- Add one interval to a merged list, returning the new merged list.
-function BookCoverage.add(list, a, b)
-    return BookCoverage.union(list, { { a, b } })
-end
-
---- Total fraction of the book covered (0..1).
-function BookCoverage.measure(list)
-    local total = 0
-    for _, interval in ipairs(list or {}) do total = total + (interval[2] - interval[1]) end
-    return math.max(0, math.min(1, total))
-end
-
---- Highest point covered (0..1).
-function BookCoverage.furthest(list)
-    local furthest = 0
-    for _, interval in ipairs(list or {}) do
-        if interval[2] > furthest then furthest = interval[2] end
-    end
-    return furthest
-end
-
---- Coverage from a set keyed "total:page".
-function BookCoverage.fromPageKeys(keys)
-    local intervals = {}
+--- Add every "total:page" key of a key set to the page set.
+function BookCoverage.pageSetAddKeys(set, keys)
     for key in pairs(keys or {}) do
-        local total, page = tostring(key):match("^(%d+):(%d+)$")
-        local interval = BookCoverage.pageInterval(page, total)
-        if interval then intervals[#intervals + 1] = interval end
+        local total, page = BookCoverage.parseKey(key)
+        if total then BookCoverage.pageSetAddRange(set, total, page, page) end
     end
-    return BookCoverage.merge(intervals)
+    return set
 end
 
---- Fraction newly covered by `today` on top of `prior`, plus the totals.
--- @return added (0..1), covered_before (0..1), covered_after (0..1)
-function BookCoverage.added(prior, today)
-    local before = BookCoverage.measure(prior)
-    local after = BookCoverage.measure(BookCoverage.union(prior, today))
-    return math.max(0, after - before), before, after
+--- Share of the book (0..1) newly read: keys not in `prior_keys` and not in
+-- `page_set`, each worth 1 / its layout's page count.
+function BookCoverage.newShare(today_keys, prior_keys, page_set)
+    local share = 0
+    for key in pairs(today_keys or {}) do
+        local total, page = BookCoverage.parseKey(key)
+        if total and not (prior_keys and prior_keys[key]) and not BookCoverage.pageSetHas(page_set, total, page) then
+            share = share + BookCoverage.pageShare(total)
+        end
+    end
+    return share
 end
 
 local function keyTime(key)

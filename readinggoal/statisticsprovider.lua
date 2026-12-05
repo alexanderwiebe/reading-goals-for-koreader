@@ -18,7 +18,6 @@ The provider only reports observed pages. Targets, carry-over, completion,
 notifications, and history stay in the goal engine (main.lua).
 ]]
 
-local BookCoverage = require("readinggoal/bookcoverage")
 local StatsDB = require("readinggoal/statsdb")
 
 local StatisticsProvider = {}
@@ -446,11 +445,11 @@ function StatisticsProvider:_pendingKeys(window, ids)
     return keys
 end
 
---- Book coverage for a daily percentage goal: which slices of the current
--- book were read inside the window, and between `window.since_ts` (when the
--- goal was set) and the window, on any synchronized device. Reading from
+--- Pages of the current book for a daily percentage goal, on any synchronized
+-- device: pages read inside the window, and pages read between
+-- `window.since_ts` (when the goal was set) and the window. Reading from
 -- before the goal existed is ignored, so re-reading a book starts fresh.
--- @return { ok, prior = intervals, today = intervals, observed_at, stale }
+-- @return { ok, today_keys = set of "total:page", prior_keys = set, observed_at, stale }
 function StatisticsProvider:getBookCoverage(_goal, _period, window)
     local problem = self:_precheck(window)
     if problem then return failure(problem, window) end
@@ -463,26 +462,24 @@ function StatisticsProvider:getBookCoverage(_goal, _period, window)
                 self.schema_ok = true
             end
             local ids = self:_resolveBookIds(conn)
-            local today_set = StatsDB.bookPages(conn, ids, window.start_ts, window.end_ts)
-            local prior_set = StatsDB.bookPagesBetween(conn, ids, since_ts, window.start_ts)
             return {
                 at = self:_now(),
                 ids = ids,
-                today_set = today_set,
-                prior = BookCoverage.fromPageKeys(prior_set),
+                today_set = StatsDB.bookPages(conn, ids, window.start_ts, window.end_ts),
+                prior_set = StatsDB.bookPagesBetween(conn, ids, since_ts, window.start_ts),
             }
         end)
         if result and result.incompatible then return nil, "incompatible", result.incompatible end
         return result, code, message
     end)
     if not entry then return failure(self.status.code ~= "ok" and self.status.code or "error", window) end
-    local keys = {}
-    for key in pairs(entry.today_set) do keys[key] = true end
-    for key in pairs(self:_pendingKeys(window, entry.ids)) do keys[key] = true end
+    local today = {}
+    for key in pairs(entry.today_set) do today[key] = true end
+    for key in pairs(self:_pendingKeys(window, entry.ids)) do today[key] = true end
     return {
         ok = true,
-        prior = entry.prior,
-        today = BookCoverage.fromPageKeys(keys),
+        today_keys = today,
+        prior_keys = entry.prior_set,
         observed_at = entry.at,
         stale = stale or nil,
         book_matched = #entry.ids > 0,
